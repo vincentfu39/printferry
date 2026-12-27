@@ -1,0 +1,35 @@
+menu "PrintFerry"
+
+choice FERRY_LINK
+    prompt "How the printer is connected"
+    default FERRY_USB if SOC_USB_OTG_SUPPORTED
+    default FERRY_UART
+
+    config FERRY_USB
+        bool "USB host (ESP32-S2 / S3 / P4)"
+        depends on SOC_USB_OTG_SUPPORTED
+
+    config FERRY_UART
+        bool "UART (any ESP32)"
+endchoice
+
+config FERRY_UART_TX
+    int "UART TX pin (to printer RX)"
+    depends on FERRY_UART
+    default 17 if IDF_TARGET_ESP32 || IDF_TARGET_ESP32S3
+    default 4
+
+config FERRY_UART_RX
+    int "UART RX pin (from printer TX)"
+    depends on FERRY_UART
+    default 16 if IDF_TARGET_ESP32
+    default 18 if IDF_TARGET_ESP32S3
+    default 5
+
+config FERRY_RESET_PIN
+    int "Hold this button 8 s to clear settings (BOOT)"
+    default 9 if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C6
+    default 35 if IDF_TARGET_ESP32P4
+    default 0
+
+endmenu

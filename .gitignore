@@ -1,0 +1,8 @@
+build*/
+managed_components/
+sdkconfig
+sdkconfig.old
+release/
+.DS_Store
+dependencies.lock
+node_modules/
