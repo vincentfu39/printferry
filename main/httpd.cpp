@@ -3,6 +3,7 @@
 #include "api.h"
 #include "plat.h"
 #include "esp_http_server.h"
+#include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -117,6 +118,10 @@ static esp_err_t page(httpd_req_t *r) {
     httpd_resp_set_status(r, "302 Found"); httpd_resp_set_hdr(r, "Location", net_online() ? "/" : "http://192.168.4.1/");
     return httpd_resp_sendstr(r, "");
   }
+  static char tag[24]; if (!tag[0]) { char h[17]; esp_app_get_elf_sha256(h, sizeof h); snprintf(tag, sizeof tag, "\"%s\"", h); }      // 韌體沒換就不用重傳整個網頁
+  char had[24] = "";
+  httpd_resp_set_hdr(r, "ETag", tag);
+  if (httpd_req_get_hdr_value_str(r, "If-None-Match", had, sizeof had) == ESP_OK && !strcmp(had, tag)) { httpd_resp_set_status(r, "304 Not Modified"); httpd_resp_set_hdr(r, "Cache-Control", "no-cache"); return httpd_resp_send(r, nullptr, 0); }
   httpd_resp_set_type(r, "text/html; charset=utf-8");
   httpd_resp_set_hdr(r, "Content-Encoding", "gzip");
   httpd_resp_set_hdr(r, "Cache-Control", "no-cache");

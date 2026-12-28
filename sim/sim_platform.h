@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <mutex>
 #include <vector>
 struct SimPlatform : xlb::Platform {
@@ -23,7 +24,9 @@ struct SimPlatform : xlb::Platform {
   void restart() override { restarts++; }
   std::mutex pm; std::vector<std::string> pushed; std::atomic<int> push_result{0};      // 0 成功 1 暫時失敗 2 被拒絕
   Push push(const std::string &url, const std::string &json, std::string &err) override { if (push_result) { err = "模擬失敗"; return push_result == 1 ? Push::Retry : Push::Rejected; } std::lock_guard<std::mutex> l(pm); pushed.push_back(url + " " + json); return Push::Ok; }
+  std::atomic<bool> offline{false}, settled{true}; bool link_settled() override { return settled; } bool reach(const std::string &, std::string &err) override { if (offline) err = "連不到智慧插座"; return !offline; }
+  std::atomic<int> fetch_result{0}; std::function<void()> on_fetch; std::vector<std::string> fetched; Push fetch(const std::string &url, std::string &err) override { if (on_fetch) on_fetch(); if (fetch_result) { err = "模擬失敗"; return fetch_result == 1 ? Push::Retry : Push::Rejected; } std::lock_guard<std::mutex> l(pm); fetched.push_back(url); return Push::Ok; }
   bool ota_begin(std::string &) override { otabuf.clear(); return true; }
   bool ota_write(const char *d, size_t n, std::string &) override { otabuf.append(d, n); return true; }
-  bool ota_end(bool c, std::string &e) override { if (c && (otabuf.empty() || (uint8_t)otabuf[0] != 0xE9)) { e = "這不是PrintFerry 的更新檔"; return false; } return true; }
+  bool ota_end(bool c, std::string &e) override { if (c && (otabuf.empty() || (uint8_t)otabuf[0] != 0xE9)) { e = "這不是 PrintFerry 的更新檔"; return false; } return true; }
 };

@@ -1,0 +1,2 @@
+# 預設是 160 MHz；加密、分析 G-code 和網頁都會用到
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y

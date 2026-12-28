@@ -1,4 +1,5 @@
 #include "app.h"
+#include "testprint.h"
 #include "cJSON.h"
 #include <algorithm>
 #include <cerrno>
@@ -14,6 +15,9 @@
 namespace xlb {
 
 static constexpr size_t WR_CHUNK = 16384;
+// 板子自己做的檔案。剛好是 8.3 格式，在卡片上的短檔名就是它自己，不管從哪裡看到都認得出來
+static const char *SHAPER_NAME = "PFSHAPER.GCO", *ADVANCE_NAME = "PFADVANC.GCO", *SDTEST_NAME = "PFSDTEST.GCO";
+static const char *HALTED = "印表機已停機；要繼續用，請把印表機關機再開機";
 static const char *TMP_NAME = "XLBUP.TMP", *OLD_NAME = "XLBOLD.BAK", *REC_NAME = "XLBOLD.TXT";
 static constexpr uint64_t BED_IDLE_MS = 13 * 60000;     // 校正放著沒動多久就收起來（印表機自己是 15 分鐘）
 
@@ -57,7 +61,13 @@ App::App(Platform &p, SdPort &sd, Printer &printer) : plat(p), pr(printer), sd_(
   plat.random((uint8_t *)&r, sizeof r); bed_rev_ = (int)(r & 0x3FFFFFFF);       // 重開後不會和舊分頁的編號相同
 }
 
-void App::begin() { load_settings(); load_history(); }
+void App::begin() {
+  load_settings(); load_history(); wiz_load(); left_read();
+  std::string t; if (!read_file(dir("nometa.json"), t)) return;
+  cJSON *a = cJSON_Parse(t.c_str());
+  { std::lock_guard<std::mutex> l(m_); for (const cJSON *o = a ? a->child : nullptr; o; o = o->next) no_meta_.insert({(uint32_t)jn(o, "size", 0), js(o, "name")}); }
+  cJSON_Delete(a);
+}
 
 // ---------------------------------------------------------------- 設定
 void App::load_settings() {
@@ -74,6 +84,7 @@ void App::load_settings() {
   s.mqtt_on = jb(o, "mqtt_on", false); s.mqtt_host = js(o, "mqtt_host"); s.mqtt_port = (int)jn(o, "mqtt_port", 1883);
   s.mqtt_user = js(o, "mqtt_user"); s.mqtt_pass = js(o, "mqtt_pass"); s.camera = js(o, "camera");
   s.ntfy_on = jb(o, "ntfy_on", false); s.ntfy_server = js(o, "ntfy_server", s.ntfy_server); s.ntfy_topic = js(o, "ntfy_topic");
+  s.off_on = jb(o, "off_on", false); s.off_url = js(o, "off_url"); s.lang = js(o, "lang") == "en" ? "en" : "zh";
   cJSON_Delete(o);
   std::lock_guard<std::mutex> l(m_); cfg_ = s; note_config(s);
 }
@@ -84,7 +95,8 @@ bool App::save_settings(const Settings &s, bool network) {
     fmtf(",\"bed_x\":%d,\"bed_y\":%d,\"nozzle_max\":%d,\"bed_max\":%d,\"baud\":%d", s.bed_x, s.bed_y, s.nozzle_max, s.bed_max, s.baud) +
     ",\"api_key\":" + jstr(s.api_key) + ",\"mqtt_on\":" + (s.mqtt_on ? "true" : "false") + ",\"mqtt_host\":" + jstr(s.mqtt_host) +
     ",\"mqtt_port\":" + std::to_string(s.mqtt_port) + ",\"mqtt_user\":" + jstr(s.mqtt_user) + ",\"mqtt_pass\":" + jstr(s.mqtt_pass) +
-    ",\"camera\":" + jstr(s.camera) + ",\"ntfy_on\":" + (s.ntfy_on ? "true" : "false") + ",\"ntfy_server\":" + jstr(s.ntfy_server) + ",\"ntfy_topic\":" + jstr(s.ntfy_topic) + "}";
+    ",\"camera\":" + jstr(s.camera) + ",\"ntfy_on\":" + (s.ntfy_on ? "true" : "false") + ",\"ntfy_server\":" + jstr(s.ntfy_server) + ",\"ntfy_topic\":" + jstr(s.ntfy_topic) +
+    ",\"off_on\":" + (s.off_on ? "true" : "false") + ",\"off_url\":" + jstr(s.off_url) + ",\"lang\":" + jstr(s.lang) + "}";
   if (!write_file_atomic(dir("settings.json"), j)) return false;
   { std::lock_guard<std::mutex> l(m_); cfg_ = s; note_config(s); }
   plat.settings_changed(network);
@@ -188,22 +200,30 @@ void App::prune_meta() {
 
 std::shared_ptr<GcodeMeta> App::meta_for(const std::string &sfn, uint32_t size) {
   { std::lock_guard<std::mutex> l(m_); if (job_.active && job_.sfn == sfn && job_.size == size) return job_.meta; }
-  return load_meta(meta_path(sfn, size), nullptr);
+  return find_meta(sfn, size, nullptr);
 }
 
 // ---------------------------------------------------------------- 傳檔
 // 背景檢查只會佔用一下子，稍等就好；真的在傳檔就直接拒絕
 bool App::flow_wait(std::string &why) {
   why = "印表機正在處理另一個動作，請稍後再試";
+  const char *OFF = pr.state().halted ? "印表機已停機，正在等插座斷電。要繼續用，請把印表機關機再開機" : "正在關掉插座，請稍後再試";
   if (maint_) { why = "PrintFerry 正在更新或重新啟動"; return false; }
+  if (off_hold_) { why = OFF; return false; }
   for (const uint64_t t = plat.ms(); !flow_.try_lock(); usleep(20000)) if (up_.active || plat.ms() - t > 4000) return false;
-  if (maint_) { flow_.unlock(); why = "PrintFerry 正在更新或重新啟動"; return false; }
+  if (maint_ || off_hold_) { flow_.unlock(); why = maint_ ? "PrintFerry 正在更新或重新啟動" : OFF; return false; }
   return true;
 }
 bool App::enter(std::string &why) {
   if (!idle_ready(why) || !flow_wait(why)) return false;
   struct G { std::mutex &m; bool on = true; ~G() { if (on) m.unlock(); } } g{flow_};      // 記憶體不足而中途離開也要解鎖
   if (!idle_ready(why)) return false;           // 等待期間可能有人開始校正或列印
+  // 校正精靈改過的參數一定要先還原，之後的動作才不會用到，也不會被存進印表機
+  bool dirty; { std::lock_guard<std::mutex> l(m_); dirty = wiz_.dirty; }
+  if (dirty) {
+    if (!wiz_restore()) { why = "校正前的參數還沒還原好，請稍後再試；一直這樣請重新啟動 PrintFerry"; return false; }
+    wiz_settle(true);                            // 接著可能印別的檔案，不能把它的結果當成測試件的
+  }
   g.on = false;
   return true;
 }
@@ -217,6 +237,11 @@ bool App::maint_begin(std::string &why, bool force) {
   return true;
 }
 bool App::idle_ready(std::string &why) const {
+  if (!idle_raw(why)) return false;
+  if (off_hold_) { why = "印表機已停機，正在等插座斷電。要繼續用，請把印表機關機再開機"; return false; }
+  return true;
+}
+bool App::idle_raw(std::string &why) const {
   const PState s = pr.state();
   if (!s.connected) why = "印表機沒有連線，請檢查 USB 線和電源";
   else if (s.halted) why = "印表機已緊急停止，請先關機再開機";
@@ -225,6 +250,7 @@ bool App::idle_ready(std::string &why) const {
   else if (s.fil != Fil::None || s.parked) why = "正在換線，完成後再試";
   else if (s.recover) why = "正在從斷電的地方恢復列印";
   else if (s.plr) why = "請先處理斷電前沒印完的列印";
+  else if (s.unsure) why = "印表機裡有一個檔案還開著，可能是暫停中的列印。請先看印表機，再到「列印」頁確認";
   else if (s.link == Link::Unknown || s.job != Job::Idle) why = "正在確認印表機狀態，請稍後再試";
   else if (s.pid.st == PidRun::Running) why = "正在校正 PID，完成後再試";
   else if (bed_mode_) why = "正在校正床面，請先完成或結束";
@@ -233,16 +259,23 @@ bool App::idle_ready(std::string &why) const {
   return false;
 }
 
+// 畫面上的名字。使用者的檔案都有副檔名，沒有副檔名的就是這裡取的，網頁才會翻譯
+static std::string label(const std::string &n) {
+  const std::string l = lower(n);
+  return l == lower(SHAPER_NAME) ? "共振補償測試塔" : l == lower(ADVANCE_NAME) ? "線性擠出測試線" : l == lower(SDTEST_NAME) ? "SD 卡測試" : n;
+}
+static const char *UNSAVED = "（紀錄還沒存進板子，會自動再試；暫時不要拔電）";
 struct Defer { std::function<void()> f; bool on = true; ~Defer() { if (on) f(); } };
 
-OpResult App::upload_begin(const std::string &raw, int64_t expected, int64_t need) {
+OpResult App::upload_begin(const std::string &raw, int64_t expected, int64_t need, bool own) {
   if (need < 0) need = expected;
-  const std::string name = safe_gcode_name(raw);
+  const std::string name = own ? raw : safe_gcode_name(raw);
   if (name.empty()) return {false, "只接受 .gcode、.gco 或 .g 檔案"};
+  if (!own && (test_file(name) || lower(name) == lower(SDTEST_NAME))) return {false, "這個檔名保留給 PrintFerry 使用，請換一個"};
   std::string why;
   if (!enter(why)) return {false, why};
   Defer drop{[this] { upload_drop(); }};         // 從這裡開始，任何離開方式（包含記憶體不足）都會還卡並解鎖
-  up_.serial = false; up_.sfn.clear(); up_.fd = -1; up_.mounted = up_.released = up_.swap_ok = up_.made = false; up_.err.clear(); up_.t0 = plat.ms();
+  up_.serial = up_.unsaved = false; up_.sfn.clear(); up_.fd = -1; up_.mounted = up_.released = up_.swap_ok = up_.made = false; up_.err.clear(); up_.t0 = plat.ms();
   up_.buf.clear(); up_.buf.reserve(WR_CHUNK + 4096);
   up_.scan.reset(new GcodeScanner([this](const char *d, size_t n) { up_.buf.append(d, n); return flush_upload(false); }));
   up_.tmp = sd_.path() + "/" + TMP_NAME;
@@ -250,8 +283,10 @@ OpResult App::upload_begin(const std::string &raw, int64_t expected, int64_t nee
   OpResult res{true, name};                      // 先準備好，成功之後就不再配置記憶體
 
   // 以印表機剛剛回報的狀態為準；M7998 再由印表機自己把關一次，螢幕上搶先開始列印也不會動到 SD 卡
+  if (!plat.link_settled()) return {false, "正在換鮑率，請稍後再傳"};
   if (!pr.refresh() || !idle_ready(why)) return {false, why.empty() ? "印表機沒有回應" : why};
   if (pr.state().link == Link::Std) { const OpResult r = std_upload(name, need); if (!r.ok) return r; drop.on = false; return res; }
+  if (!sd_.usable()) return {false, "這塊板子用 UART 連接，只能傳給一般的 Marlin。強化版韌體請改用 USB（ESP32-S2 或 S3）"};
   if (pr.state().sd == 0) pr.idle_cmd("M21", 15000);
   up_.released = true;
   if (pr.state().sd != 2) {
@@ -289,10 +324,44 @@ bool App::swap_recover() {
     if (!read_file(rec, n, 512) || safe_gcode_name(n) != n || n.empty()) return false;
     const std::string target = sd_.path() + "/" + n;
     if (::stat(target.c_str(), &st) != 0) { if (errno != ENOENT || ::rename(old.c_str(), target.c_str())) return false; }
-    else if (::unlink(old.c_str())) return false;             // 新檔已經就位，備份用不到了
+    else {                                        // 新檔已經就位。確定它不會配到舊的零件圖，才能刪備份
+      std::string a; const uint32_t size = (uint32_t)st.st_size;
+      if (!card_name(n, a) || !drop_metas(a)) { block_meta(size, n); return false; }
+      if (::unlink(old.c_str())) return false;
+    }
   }
   else if (errno != ENOENT) return false;
   return !::unlink(rec.c_str()) || errno == ENOENT;
+}
+
+// 剛改名時偶爾讀不到短檔名，多試幾次
+bool App::card_name(const std::string &name, std::string &sfn) {
+  for (int i = 0; i < 3; i++) { sfn.clear(); if (sd_.short_name(name, sfn) && !sfn.empty()) return true; }
+  return false;
+}
+// 不看檔案清單：重開之後清單是空的，舊資料還在
+bool App::drop_metas(const std::string &sfn) {
+  const std::string head = lower(meta_path(sfn, 0)).substr(dir("meta/").size()), key = head.substr(0, head.size() - 1);
+  DIR *p = opendir(dir("meta").c_str()); if (!p) return false;
+  std::vector<std::string> v;
+  while (dirent *e = readdir(p)) { const std::string n = e->d_name; if (n.size() > key.size() && lower(n.substr(0, key.size())) == key && n.find_first_not_of("0123456789", key.size()) == std::string::npos) v.push_back(n); }
+  closedir(p);
+  bool ok = true; for (auto &n : v) if (::unlink((dir("meta/") + n).c_str()) && errno != ENOENT) ok = false;
+  return ok;
+}
+// 不確定卡片上是哪個檔案：這個大小的檔案都不顯示零件圖，免得停錯零件。同名檔案重新傳好之後才解除
+bool App::block_meta(uint32_t size, const std::string &name) { { std::lock_guard<std::mutex> l(m_); no_meta_.insert({size, name}); } return store_blocks(); }
+void App::unblock_meta(const std::string &name) {
+  { std::lock_guard<std::mutex> l(m_); for (auto i = no_meta_.begin(); i != no_meta_.end();) if (i->second == name) i = no_meta_.erase(i); else ++i; }
+  store_blocks();                                // 沒寫成功：重開之後這個檔案會看不到零件圖，但不會用錯
+}
+bool App::store_blocks() {
+  std::string o; { std::lock_guard<std::mutex> l(m_); for (auto &x : no_meta_) o += fmtf("%s{\"size\":%u,\"name\":", o.empty() ? "[" : ",", (unsigned)x.first) + jstr(x.second) + "}"; }
+  return o.empty() ? !::unlink(dir("nometa.json").c_str()) || errno == ENOENT : write_file_atomic(dir("nometa.json"), o + "]");
+}
+std::shared_ptr<GcodeMeta> App::find_meta(const std::string &sfn, uint32_t size, std::string *name) const {
+  { std::lock_guard<std::mutex> l(m_); const auto i = no_meta_.lower_bound({size, ""}); if (i != no_meta_.end() && i->first == size) return nullptr; }
+  return load_meta(meta_path(sfn, size), name);
 }
 
 bool App::flush_upload(bool all) {
@@ -319,21 +388,155 @@ static std::string std_sfn(const std::string &name) {
   uint32_t x = 2166136261u; for (unsigned char c : name) x = (x ^ c) * 16777619u;
   return b + fmtf("%05X", (unsigned)((x ^ x >> 20) & 0xFFFFF)) + ".GCO";
 }
+bool App::test_file(const std::string &sfn) {
+  const std::string l = lower(sfn);
+  for (const char *n : {SHAPER_NAME, ADVANCE_NAME}) if (l == lower(n) || l == lower(std_sfn(n))) return true;
+  return false;
+}
 static bool has_unsupported(const CmdResult &r) { return r.refused == "unsupported"; }
 
 // 先在板子裡記下正在寫哪個檔案：中途斷電或斷線，下次連上就把那個不完整的檔案刪掉
+static bool valid_sfn(const std::string &s);
+static const char *LEFT_BAD = "板子讀不到「沒傳完的檔案」紀錄，或是紀錄太多了。不知道哪個檔案不完整，所以先不能列印或傳檔。請到「檔案」頁處理";
+// 在檔案清單裡找根目錄的檔案。只讀不開，不會動到印表機目前打開的檔案。清單沒收完整就是 Unknown
+App::Gone App::sd_listed(const std::string &sfn, uint32_t &size) {
+  const CmdResult r = pr.list_find(sfn, 60000); bool in = false;
+  if (!r.ok()) return Gone::Unknown;
+  for (auto &l : r.lines) {
+    if (l.find("Begin file list") != std::string::npos) in = true;
+    else if (l.find("End file list") != std::string::npos) return in ? Gone::Absent : Gone::Unknown;
+    else if (unsigned n; in && starts_with(lower(l), lower(sfn + " ").c_str()) && sscanf(l.c_str() + sfn.size(), " %u", &n) == 1) { size = n; return Gone::No; }
+  }
+  return Gone::Unknown;
+}
+// 刪掉根目錄的檔案。「刪除失敗」可能是本來就沒有，也可能是刪不掉，再看清單
+App::Gone App::sd_gone(const std::string &sfn) {
+  const CmdResult d = pr.idle_cmd("M30 /" + sfn, 10000); uint32_t z;
+  return !d.ok() ? Gone::Unknown : d.has("File deleted") ? Gone::Yes : d.has("Deletion failed") ? sd_listed(sfn, z) : Gone::Unknown;
+}
+// 讀板子裡的一筆紀錄。-1：有，但讀不到
+static int read_mark(const std::string &p, std::string &f, size_t max) {
+  struct stat sb; f.clear();
+  if (::stat(p.c_str(), &sb)) return errno == ENOENT ? 0 : -1;
+  if (read_file(p, f, max)) return 1;
+  f.clear(); return -1;
+}
+static constexpr size_t MAX_SUSPECTS = 64;
+// 每行一個小寫檔名，最後一定有換行。有一點不對就整份不能信
+static bool parse_suspects(const std::string &t, std::vector<std::string> &v) {
+  v.clear(); if (t.empty()) return false;         // 沒有名字的時候整個檔案會刪掉，空的就是壞了
+  for (size_t i = 0, e; i < t.size(); i = e + 1) {
+    if ((e = t.find('\n', i)) == std::string::npos) return false;
+    const std::string f = t.substr(i, e - i); if (!valid_sfn(f) || lower(f) != f) return false;
+    v.push_back(f);
+  }
+  return v.size() <= MAX_SUSPECTS;
+}
+// 記下或移除一個可能不完整的檔案。回傳 false：沒寫進板子
+bool App::suspect(const std::string &sfn, bool add) {
+  std::vector<std::string> v; { std::lock_guard<std::mutex> l(m_); if (left_bad_ && add) return false; v = suspects_; }
+  const size_t n = v.size(); const std::string k = lower(sfn);
+  v.erase(std::remove(v.begin(), v.end(), k), v.end());
+  if (add) { if (v.size() >= MAX_SUSPECTS) return false; v.push_back(k); } else if (v.size() == n) return true;
+  std::string t; for (auto &x : v) t += x + "\n";
+  const std::string p = dir("suspect.txt");
+  if (t.empty() ? ::unlink(p.c_str()) && errno != ENOENT : !write_file_atomic(p, t)) return false;
+  std::lock_guard<std::mutex> l(m_); suspects_ = v; if (add) retired_.erase(std::remove(retired_.begin(), retired_.end(), k), retired_.end()); if (!add && lower(suspect_seen_) == k) suspect_seen_.clear();
+  return true;
+}
+bool App::no_print(const std::string &sfn) const {      // 需持有 m_
+  const std::string k = lower(sfn);
+  return test_file(sfn) || (!left_[0].empty() && k == lower(left_[0])) || std::find(suspects_.begin(), suspects_.end(), k) != suspects_.end();
+}
+// 刪掉上次留下的檔案（partial.txt：沒傳完的；test.txt：校正的測試件），再清掉紀錄。沒有留下也算成功
+bool App::clean_left(bool test, bool *sure) {      // sure：印表機說真的刪掉了，不只是清單裡沒有
+  std::string f; const std::string p = dir(test ? "test.txt" : "partial.txt"); const int got = read_mark(p, f, 64);
+  if (!got) return true;
+  if (test && !test_file(f)) {                    // 測試件的檔名是固定的，讀不到紀錄也知道要刪哪些
+    for (const char *n : {SHAPER_NAME, ADVANCE_NAME}) { const Gone g = sd_gone(pr.state().link == Link::Std ? std_sfn(n) : n); if (g != Gone::Yes && g != Gone::Absent) return false; }
+  }
+  else if (bool good = false; !test && ([&] { std::lock_guard<std::mutex> l(m_); good = std::find(retired_.begin(), retired_.end(), lower(f)) != retired_.end(); }(), good)) {}      // 已經重新傳完：只清紀錄，不能刪檔案
+  else if (!test && (got < 0 || !valid_sfn(f))) return false;      // 不知道是哪一個檔案：讓使用者決定
+  else {
+    const Gone g = sd_gone(f);
+    if (g != Gone::Yes && g != Gone::Absent) return false;
+    if (!test && !suspect(f, g == Gone::Absent)) return false;
+    if (sure) *sure = g == Gone::Yes;
+  }
+  const bool ok = !::unlink(p.c_str()) || errno == ENOENT;
+  if (ok) { if (!f.empty()) forget_file(f); left_read(); }
+  return ok;
+}
+// 同一個短檔名以前記成沒傳完，現在是完整的檔案了：清掉紀錄。
+// 回傳 false：沒寫成功，或一時讀不到、不知道裡面有沒有它。先記著，tick 會再試；讀得到之後照樣可以用
+bool App::retire(const std::string &sfn) {
+  const std::string k = lower(sfn), list = dir("suspect.txt"), part = dir("partial.txt"); std::string f, t; std::vector<std::string> v; bool ok = true;
+  const int z = read_mark(list, f, 8192);         // 看檔案裡的，不看記憶體裡的：可能是讀不到的時候留下的
+  if (z && (z < 0 || !parse_suspects(f, v))) ok = false;
+  else if (std::find(v.begin(), v.end(), k) != v.end()) {
+    for (auto &x : v) if (x != k) t += x + "\n";
+    ok = t.empty() ? !::unlink(list.c_str()) || errno == ENOENT : write_file_atomic(list, t);
+  }
+  const int r = read_mark(part, f, 64);
+  if (r < 0) ok = false; else if (r && lower(f) == k) ok = (!::unlink(part.c_str()) || errno == ENOENT) && ok;
+  { std::lock_guard<std::mutex> l(m_); retired_.erase(std::remove(retired_.begin(), retired_.end(), k), retired_.end()); if (!ok) retired_.push_back(k); if (lower(suspect_seen_) == k) suspect_seen_.clear(); }
+  left_read(); return ok;
+}
+void App::left_read() {                         // 畫面要提醒哪個檔案不能印
+  std::string a, b, c; std::vector<std::string> v; const int x = read_mark(dir("partial.txt"), a, 64), z = read_mark(dir("suspect.txt"), c, 8192);
+  const bool list = !z || (z > 0 && parse_suspects(c, v)), full = x && v.size() >= MAX_SUSPECTS && std::find(v.begin(), v.end(), lower(a)) == v.end();      // 滿了又多一個，記不下
+  const bool bad = x < 0 || !list || (x && !valid_sfn(a)) || full; if (x && !valid_sfn(a)) a.clear();
+  read_mark(dir("test.txt"), b, 64); if (!test_file(b)) b.clear();
+  std::lock_guard<std::mutex> l(m_);
+  auto good = [&](const std::string &f) { return std::find(retired_.begin(), retired_.end(), lower(f)) != retired_.end(); };      // 紀錄是舊的，檔案已經完整
+  if (good(a)) a.clear();
+  if (!list) v = suspects_;                       // 讀不到就先用記得的
+  v.erase(std::remove_if(v.begin(), v.end(), good), v.end());
+  left_[0] = a; left_[1] = b; suspects_ = v; left_bad_ = bad;
+}
+// 畫面上要提醒的那一個。一次只處理一個。?：紀錄讀不到、壞了或滿了。需持有 m_
+std::string App::left_name(Link link) const {
+  return left_bad_ ? "?" : !left_[0].empty() ? left_[0] : !suspect_seen_.empty() ? suspect_seen_ : link == Link::Std && wiz_.st == Wiz::None && !job_.active ? left_[1] : "";
+}
+// 使用者按了刪除。want：按下時畫面上的檔名，已經換了就不能刪
+OpResult App::clean_now(const std::string &want) {
+  left_read(); std::string now; bool part, seen; { std::lock_guard<std::mutex> l(m_); now = left_name(pr.state().link); part = !left_[0].empty(); seen = !part && !suspect_seen_.empty(); files_ok_ = false; }
+  if (want.empty()) return {false, "這個網頁是舊的，請重新整理後再試"};      // 不知道使用者看到的是哪一個
+  if (now.empty()) return {true, "已經沒有要刪除的檔案"};
+  if (want != now) return {false, "要刪除的檔案已經換了，請看最新的畫面再按一次"};
+  if (now == "?") {                               // 只清掉不能用的紀錄，不刪檔案
+    std::string f; std::vector<std::string> v; const int r = read_mark(dir("partial.txt"), f, 64); bool ok = true;
+    if (r < 0 || (r && !valid_sfn(f))) ok = !::unlink(dir("partial.txt").c_str()) || errno == ENOENT;
+    const int z = read_mark(dir("suspect.txt"), f, 8192);
+    if (z && (z < 0 || !parse_suspects(f, v) || v.size() >= MAX_SUSPECTS)) ok = (!::unlink(dir("suspect.txt").c_str()) || errno == ENOENT) && ok;
+    left_read();
+    return ok ? OpResult{true, "已清除紀錄。請把最近傳的檔案重新上傳再印"} : OpResult{false, "板子的內部儲存寫不進去，請重新啟動 PrintFerry 再試"};
+  }
+  bool sure = true, ok;
+  if (seen) { const Gone g = sd_gone(now); ok = g == Gone::Yes && suspect(now, false); }
+  else ok = clean_left(!part, &sure);
+  if (!ok) return {false, "檔案還刪不掉，請確認印表機的 SD 卡已插好、沒有防寫"};
+  return {true, sure ? "已刪除" : "卡片上找不到這個檔案，不能確定已經刪除。之後如果又出現，也不能列印，要重新上傳"};
+}
 OpResult App::std_upload(const std::string &name, int64_t) {
   up_.sfn = std_sfn(name);
-  if (!write_file_atomic(dir("partial.txt"), up_.sfn)) return {false, "板子的內部儲存寫不進去，沒有開始傳檔"};
+  static const char *NO_DISK = "板子的內部儲存寫不進去，沒有開始傳檔";
   std::string why;
   // 舊的零件圖先作廢，檔案換掉之後才不會停錯零件
-  { std::vector<uint32_t> sz; { std::lock_guard<std::mutex> l(m_); for (auto &f : files_) if (f.sfn == up_.sfn) sz.push_back(f.size); }
-    for (uint32_t s : sz) if (::unlink(meta_path(up_.sfn, s).c_str()) && errno != ENOENT) { ::unlink(dir("partial.txt").c_str()); return {false, "板子的內部儲存寫不進去，沒有開始傳檔"}; } }
-  forget_file(up_.sfn); flush_records(true);
+  if (!drop_metas(up_.sfn)) return {false, NO_DISK};
+  forget_file(up_.sfn); up_.unsaved = !flush_records(true);
   pr.idle_cmd("M21", 15000);
+  // 同名的舊檔先刪掉，才記下「正在寫這個檔案」：之後任何時候重開，照紀錄刪掉的一定是沒傳完的，不會是好的檔案
+  left_read(); { std::lock_guard<std::mutex> l(m_); if (left_bad_) return {false, LEFT_BAD}; }
+  if (!clean_left(false)) return {false, "上次沒傳完的檔案還刪不掉，請確認印表機的 SD 卡已插好、沒有防寫"};
+  switch (sd_gone(up_.sfn)) { case Gone::Yes: case Gone::Absent: break; case Gone::No: return {false, "SD 卡上的同名舊檔刪不掉，請確認卡片沒有防寫"}; default: return {false, "印表機沒有讀到 SD 卡"}; }
+  // 這個檔名以前傳完過、只是紀錄還沒清掉：那個檔案已經刪了，從現在起它又是沒傳完的
+  { std::lock_guard<std::mutex> l(m_); retired_.erase(std::remove(retired_.begin(), retired_.end(), lower(up_.sfn)), retired_.end()); }
+  if (!write_file_atomic(dir("partial.txt"), up_.sfn)) return {false, NO_DISK};
+  left_read();
   std::string().swap(up_.buf);                    // 逐行送，不需要大緩衝
   up_.serial = true;
-  if (!pr.save_begin(up_.sfn, why)) { ::unlink(dir("partial.txt").c_str()); up_.serial = false; return {false, why}; }
+  if (!pr.save_begin("/" + up_.sfn, why)) { up_.serial = false; return {false, why}; }      // 不確定檔案有沒有建立，紀錄留給 tick 去刪
   up_.made = true;
   up_.scan->lines = [this](const std::string &l) { if (pr.save_line(l)) return true; up_.err = "傳到一半印表機沒有回應，或一直收到錯誤的資料"; return false; };
   return {true, ""};
@@ -345,27 +548,35 @@ OpResult App::std_finish(bool print, std::string *sfn_out) {      // upload_fini
   if (!pr.save_end()) return {false, "印表機沒有確認存檔，已取消"};
   up_.serial = false;                            // 檔案已經關好；之後失敗只要刪檔
   const std::string sfn = up_.sfn, name = up_.name; const uint32_t size = meta->bytes;
-  // 打開檔案，讓印表機自己說大小；和送出去的一個位元組都不能差
-  const CmdResult r = pr.idle_cmd("M23 " + sfn, 15000);
-  uint32_t got = 0; bool open = false;
+  // 讓印表機自己說大小，和送出去的一個位元組都不能差。只傳不印就看檔案清單，不去打開它：
+  // 開著的檔案關不掉，這塊板子之後重開會分不出是不是暫停中的列印。清單裡找不到（檔案太多、沒有大小）才打開
+  uint32_t got = 0; bool open = !print && sd_listed(sfn, got) == Gone::No; CmdResult r;
+  if (!open) r = pr.idle_cmd("M23 /" + sfn, 15000);
   for (auto &l : r.lines) { const size_t p = l.find("Size: "); if (l.find("File opened") != std::string::npos && p != std::string::npos) { open = true; got = strtoul(l.c_str() + p + 6, nullptr, 10); } }
   if (!open || got != size) return {false, open ? fmtf("印表機收到的大小不對（%u，應該是 %u），已取消", (unsigned)got, (unsigned)size) : "傳完之後印表機打不開檔案，已取消"};
+  if (!suspect(sfn, false) || (::unlink(dir("partial.txt").c_str()) && errno != ENOENT)) return {false, "板子的內部儲存寫不進去，已取消；請重新啟動 PrintFerry 再試"};      // 紀錄還在的話，下次會把這個檔案刪掉
+  left_read(); up_.made = false;
   const bool kept = save_meta(sfn, size, name, *meta);
-  if (!kept) ::unlink(meta_path(sfn, size).c_str());
-  up_.made = false; ::unlink(dir("partial.txt").c_str());
   { std::lock_guard<std::mutex> l(m_);
     files_.erase(std::remove_if(files_.begin(), files_.end(), [&](const FileEntry &f) { return f.sfn == sfn; }), files_.end());
     files_.push_back({sfn, name, size, kept, meta->est_sec, (int)meta->objects.size()}); files_ok_ = false; }
   if (sfn_out) *sfn_out = sfn;
   OpResult res{true, "已傳到印表機 SD 卡"};
-  if (print) { res = start_on_printer(sfn, size); if (!res.ok) res.msg = "檔案已傳完，但沒有開始列印：" + res.msg; }
-  if (res.ok && !kept) res.msg += "（零件資料沒存成功，這次看不到零件圖）";
+  // 檢查碼只有 8 位元，壞得多的時候會有漏網的。雜訊多就不自動開始
+  const uint32_t bad = pr.save_noise();
+  const bool noisy = bad >= 3 && bad > size / 500000;
+  if (print && noisy) res = {false, fmtf("檔案已傳完，但線路雜訊太多（%u 行收到時是壞的），內容可能有錯，所以沒有開始列印。請換一條短的線或降低鮑率，再傳一次", (unsigned)bad)};
+  else if (print) { res = start_on_printer(sfn, size); if (!res.ok) res.msg = "檔案已傳完，但沒有開始列印：" + res.msg; }
+  if (!kept) res.msg += "（零件資料沒存成功，這次看不到零件圖）";
+  if (up_.unsaved) res.msg += UNSAVED;
   return res;
 }
 
-void App::area(float &x, float &y) const {
+// 回傳 false：設定沒填，印表機也沒回報，220 只是拿來畫圖用的
+bool App::area(float &x, float &y) const {
   const Settings c = settings(); const PState s = pr.state();
   x = c.bed_x ? c.bed_x : s.area_x > 0 ? s.area_x : 220; y = c.bed_y ? c.bed_y : s.area_y > 0 ? s.area_y : 220;
+  return (c.bed_x || s.area_x > 0) && (c.bed_y || s.area_y > 0);
 }
 
 bool App::give_back_sd() {
@@ -380,8 +591,7 @@ bool App::upload_drop() noexcept {
     if (up_.fd >= 0) { ::close(up_.fd); up_.fd = -1; }
     if (up_.serial) pr.save_end();
     if (up_.made && !up_.sfn.empty()) {           // 標準模式：刪掉不完整的檔案。現在刪不掉，tick 之後會再試
-      const CmdResult r = pr.idle_cmd("M30 " + up_.sfn, 10000);
-      if (r.ok() && r.has("File deleted")) ::unlink(dir("partial.txt").c_str()); else clean = false;
+      if (!clean_left(false)) clean = false;
       up_.made = false;
     }
     up_.serial = false;
@@ -415,29 +625,40 @@ OpResult App::upload_finish(bool print, std::string *sfn_out) {
   const bool replace = ::stat(final.c_str(), &st) == 0;
   std::string sfn; const std::string name = up_.name; const uint32_t size = meta->bytes;
   // 舊的零件圖一定要先作廢：之後任何一步失敗或斷電，都不能把舊圖配上新檔案，否則會停錯零件
-  auto drop_meta = [&](const std::string &s) { return !::unlink(meta_path(s, size).c_str()) || errno == ENOENT; };
-  static const char *NO_META = "板子的內部儲存寫不進去，沒有更換檔案；請重新啟動PrintFerry 再試";
-  if (replace && sd_.short_name(name, sfn) && !drop_meta(sfn)) return bad(NO_META);
+  static const char *NO_META = "板子的內部儲存寫不進去，沒有更換檔案；請重新啟動 PrintFerry 再試", *NO_NAME = "讀不到檔案在卡片上的短檔名，沒有更換檔案；請再傳一次";
+  const uint32_t was = replace ? (uint32_t)st.st_size : 0; std::string sfn0;
+  std::set<std::pair<uint32_t, std::string>> before; { std::lock_guard<std::mutex> l(m_); before = no_meta_; }
+  auto unmark = [&] { { std::lock_guard<std::mutex> l(m_); no_meta_ = before; } store_blocks(); };
   if (replace) {                                  // 先把舊檔改名留著，新檔就位後才刪
     // 上次的備份還沒收拾好就不能再用同一個備份檔名，否則會弄丟其中一份
     if (!up_.swap_ok) return bad("SD 卡上有一份沒收拾完的備份 XLBOLD.BAK，沒有取代同名檔案；請換個檔名，或用電腦確認後刪除它");
-    if (!write_plain(rec, up_.name)) { ::unlink(rec.c_str()); return bad("無法取代同名的舊檔案，舊檔案還在"); }
-    if (::rename(final.c_str(), old.c_str())) { ::unlink(rec.c_str()); return bad("無法取代同名的舊檔案，舊檔案還在"); }
+    if (!card_name(name, sfn0)) return bad(NO_NAME);
+    if (!drop_metas(sfn0)) return bad(NO_META);
+  }
+  // 換檔之前先在板子裡記下「這個大小的檔案不顯示零件圖」，全部確認完才解除。中途斷電，重開之後也還有效
+  if (!block_meta(size, name) || (replace && !block_meta(was, name))) { unmark(); return bad(NO_META); }
+  if (replace) {
+    if (!write_plain(rec, up_.name)) { unmark(); ::unlink(rec.c_str()); return bad("無法取代同名的舊檔案，舊檔案還在"); }
+    if (::rename(final.c_str(), old.c_str())) { unmark(); ::unlink(rec.c_str()); return bad("無法取代同名的舊檔案，舊檔案還在"); }
   }
   if (::rename(up_.tmp.c_str(), final.c_str())) {
-    if (replace && !::rename(old.c_str(), final.c_str())) ::unlink(rec.c_str());
+    if (!replace) unmark(); else if (!::rename(old.c_str(), final.c_str())) { ::unlink(rec.c_str()); std::string back; if (card_name(name, back) && back == sfn0) unmark(); }
     return bad("無法改成正式檔名");
   }
   up_.made = false;
-  sfn.clear();
-  const bool named = sd_.short_name(name, sfn);
-  if (named && !drop_meta(sfn)) {                 // 短檔名和取代前不同，而且那個名字留有刪不掉的舊圖
-    if (!::unlink(final.c_str()) && replace && !::rename(old.c_str(), final.c_str())) ::unlink(rec.c_str());
-    return {false, NO_META};
+  const bool named = card_name(name, sfn);
+  if (!named || !drop_metas(sfn)) {          // 不能確定新檔案不會配到舊圖：換回原來的檔案，每一步都要確認成功
+    if (!::unlink(final.c_str()) && (!replace || !::rename(old.c_str(), final.c_str()))) {
+      std::string back; if (replace) ::unlink(rec.c_str());
+      if (!replace || (card_name(name, back) && back == sfn0)) unmark();
+      return {false, named ? NO_META : NO_NAME};
+    }
+    // 備份和紀錄都留在卡片上，下次傳檔時再處理
+    return {false, replace ? "檔案只換到一半，卡片上這個檔案可能是新的，也可能不見了。請先不要列印它，重新傳一次；舊檔案留在 XLBOLD.BAK" : "檔案沒有完整處理好。請先不要列印它，重新傳一次"};
   }
   if (replace && !::unlink(old.c_str())) ::unlink(rec.c_str());
-  if (!named) return {false, "檔案已寫入，但讀不到短檔名；請從印表機螢幕選檔"};
-  forget_file(sfn); flush_records(true);
+  forget_file(sfn); up_.unsaved = !flush_records(true);
+  unblock_meta(name);
   const bool kept = save_meta(sfn, size, name, *meta);
   up_.mounted = false;
   const bool back = give_back_sd();
@@ -446,13 +667,15 @@ OpResult App::upload_finish(bool print, std::string *sfn_out) {
     files_.erase(std::remove_if(files_.begin(), files_.end(), [&](const FileEntry &f) { return f.sfn == sfn; }), files_.end());
     files_.push_back({sfn, name, size, kept, meta->est_sec, (int)meta->objects.size()}); files_ok_ = false; }
   if (sfn_out) *sfn_out = sfn;
-  if (!back) return {false, "檔案已寫入，但印表機沒有重新載入 SD 卡；請在印表機螢幕按「載入儲存卡」"};
+  if (!retire(sfn)) up_.unsaved = true;
+  if (!back) return {false, std::string("檔案已寫入，但印表機沒有重新載入 SD 卡；請在印表機螢幕按「載入儲存卡」") + (up_.unsaved ? UNSAVED : "")};
   OpResult res{true, "已傳到印表機 SD 卡"};
   if (print) {
     res = start_on_printer(sfn, size);
     if (!res.ok) res.msg = "檔案已傳完，但沒有開始列印：" + res.msg;
   }
-  if (res.ok && !kept) res.msg += "（零件資料沒存成功，這次看不到零件圖）";
+  if (!kept) res.msg += "（零件資料沒存成功，這次看不到零件圖）";
+  if (up_.unsaved) res.msg += UNSAVED;
   return res;
 }
 
@@ -466,6 +689,8 @@ static bool valid_sfn(const std::string &s) {
 
 // 需持有 flow_。印表機會自己確認閒置、檔案存在、大小相同，才一次完成選檔與開始
 OpResult App::start_on_printer(const std::string &sfn, uint32_t size) {
+  bool dirty; { std::lock_guard<std::mutex> l(m_); dirty = wiz_.dirty; }
+  if (dirty && !wiz_own_ && !wiz_restore()) return {false, "校正時改過的參數還沒還原，沒有開始列印；請稍後再試"};
   { std::lock_guard<std::mutex> l(m_); next_sfn_ = sfn; next_size_ = size; next_name_ = sfn; for (auto &f : files_) if (f.sfn == sfn) next_name_ = f.name; }
   if (pr.state().link == Link::Std) {
     if (!pr.refresh() || pr.state().job != Job::Idle) return {false, "印表機不是閒置狀態，沒有開始列印"};
@@ -484,12 +709,16 @@ OpResult App::start_on_printer(const std::string &sfn, uint32_t size) {
   return {true, "開始列印"};
 }
 
-OpResult App::start_file(const std::string &sfn, uint32_t want) {
+OpResult App::start_file(const std::string &from, uint32_t want) {
+  const std::string sfn = from.substr(std::min(from.size(), from.find_first_not_of('/')));      // 前面多一個斜線也是同一個檔案
   if (!valid_sfn(sfn)) return {false, "檔名不正確或資料夾太深"};
+  if (test_file(sfn)) return {false, "這是校正用的測試件，請從「校正」頁重新開始，參數才會自動還原"};
   std::string why;
   if (!enter(why)) return {false, why};
   std::lock_guard<std::mutex> g(flow_, std::adopt_lock);
   uint32_t size = 0;
+  bool bad; { std::lock_guard<std::mutex> l(m_); bad = left_bad_; } if (bad) left_read();      // 可能只是一時讀不到
+  { std::lock_guard<std::mutex> l(m_); if (left_bad_) return {false, LEFT_BAD}; if (no_print(sfn)) return {false, "這個檔案沒有傳完，不能列印"}; }
   { std::lock_guard<std::mutex> l(m_); for (auto &f : files_) if (f.sfn == sfn) size = f.size; }
   // 從紀錄再印一次：印表機會自己確認檔案還在、大小也相同
   if (want) { if (size && size != want) return {false, "SD 卡裡的這個檔案已經換過了，請到「檔案」頁選擇"}; size = want; }
@@ -502,13 +731,14 @@ OpResult App::delete_file(const std::string &sfn) {
   std::string why;
   if (!enter(why)) return {false, why};
   std::lock_guard<std::mutex> g(flow_, std::adopt_lock);
+  if (!drop_metas(sfn)) return {false, "板子的內部儲存寫不進去，沒有刪除；請重新啟動 PrintFerry 再試"};      // 先作廢零件圖，之後同名的檔案才不會用到
   const CmdResult r = pr.idle_cmd("M30 /" + sfn, 10000);
   if (!r.ok()) return {false, r.why()};
   if (!r.has("File deleted")) return {false, "印表機沒有刪除這個檔案"};
-  forget_file(sfn); flush_records(true);
+  suspect(sfn, false); forget_file(sfn); const bool saved = flush_records(true);
   std::lock_guard<std::mutex> l(m_);
-  for (auto it = files_.begin(); it != files_.end(); ++it) if (it->sfn == sfn) { ::unlink(meta_path(sfn, it->size).c_str()); files_.erase(it); break; }
-  return {true, "已刪除"};
+  for (auto it = files_.begin(); it != files_.end(); ++it) if (it->sfn == sfn) { files_.erase(it); break; }
+  return {true, std::string("已刪除") + (saved ? "" : UNSAVED)};
 }
 
 bool App::refresh_files(OpResult &res) {
@@ -519,7 +749,7 @@ bool App::refresh_files(OpResult &res) {
   if (r.ok() && r.has("No media")) { if (pr.state().sd == 2) give_back_sd(); else pr.idle_cmd("M21", 15000); r = pr.idle_cmd("M20 L", 20000); }
   if (!r.ok()) { res = {false, r.why()}; return false; }
   if (r.has("No media")) { res = {false, "印表機沒有讀到 SD 卡"}; return false; }
-  std::vector<FileEntry> v; bool in = false;
+  std::vector<FileEntry> v; bool in = false; std::string seen;
   for (auto &ln : r.lines) {
     if (ln.find("Begin file list") != std::string::npos) { in = true; continue; }
     if (ln.find("End file list") != std::string::npos) break;
@@ -529,30 +759,43 @@ bool App::refresh_files(OpResult &res) {
     FileEntry f; f.sfn = ln.substr(0, a); f.size = sz; f.name = trim(e);
     if (f.name.empty()) f.name = f.sfn;
     if (!valid_sfn(f.sfn)) continue;
+    { std::lock_guard<std::mutex> l(m_); if (std::find(suspects_.begin(), suspects_.end(), lower(f.sfn)) != suspects_.end()) seen = f.sfn; if (no_print(f.sfn)) continue; }      // 沒傳完的和測試件，不能印
     std::string nm;
-    if (auto m = load_meta(meta_path(f.sfn, f.size), &nm)) { f.has_meta = true; f.est = m->est_sec; f.objects = m->objects.size(); if (!nm.empty()) f.name = nm; }
+    if (auto m = find_meta(f.sfn, f.size, &nm)) { f.has_meta = true; f.est = m->est_sec; f.objects = m->objects.size(); if (!nm.empty()) f.name = nm; }
     v.push_back(std::move(f));
     if (v.size() >= 300) break;
   }
   std::lock_guard<std::mutex> l(m_);
-  files_.swap(v); files_ok_ = true;
+  files_.swap(v); files_ok_ = true; suspect_seen_ = seen;
   res = {true, ""};
   return true;
 }
 
 // ---------------------------------------------------------------- 列印工作
+// 切片軟體沒寫重量時用長度估算（1.75 mm、PLA 密度）
+static float grams_of(const GcodeMeta &m) { return m.filament_g > 0 ? m.filament_g : m.filament_mm * 2.405f * 1.24f / 1000; }
+static std::string reason_en(const std::string &w) {
+  static const char *T[][2] = {{"手動停止", "stopped by you"}, {"在印表機上停止", "stopped at the printer"}, {"印表機重新啟動", "the printer restarted"}, {"印表機緊急停止", "emergency stop"}};
+  for (auto &t : T) if (w == t[0]) return t[1];
+  return w.empty() ? "unknown reason" : w;
+}
+std::string App::reason(const std::string &w) const { return en() ? reason_en(w) : w; }
 void App::on_job(const JobEvent &e) {
   if (e.type == JobEvent::Ended) {
     std::lock_guard<std::mutex> l(m_);
     if (job_.active) {
       Hist h;
       h.name = job_.name; h.at = plat.now(); h.secs = (uint32_t)((plat.ms() - job_.started_ms) / 1000);
-      h.ok = e.completed; h.why = e.reason; h.grams = job_.meta ? job_.meta->filament_g : 0;
-      h.cancelled = __builtin_popcount(job_.cancelled); if (job_.exact) { h.sfn = job_.sfn; h.size = job_.size; }
-      stats_.jobs++; stats_.ok += h.ok; stats_.secs += h.secs; stats_.svc_secs += h.secs; if (h.ok) stats_.grams += h.grams;
-      const std::string n = h.name.empty() ? "這次列印" : h.name.substr(0, h.name.rfind('.'));
-      if (h.ok) notice("印完了", n + "，花了 " + (h.secs >= 3600 ? fmtf("%u 小時 ", (unsigned)(h.secs / 3600)) : "") + fmtf("%u 分", (unsigned)(h.secs / 60 % 60)), false);
-      else if (h.why != "手動停止" && h.why != "印表機緊急停止") notice("沒有印完", n + "：" + h.why, true);     // 自己按的停止不用通知；緊急停止另外會通知
+      h.ok = e.completed; h.why = e.reason; h.grams = job_.meta ? grams_of(*job_.meta) : 0;
+      const uint32_t total = e.size ? e.size : job_.size; const double used = h.ok ? h.grams : total ? h.grams * std::min(1.0, (double)e.pos / total) : 0;      // 沒印完就照進度算
+      h.cancelled = __builtin_popcount(job_.cancelled); if (job_.exact && !test_file(job_.sfn)) { h.sfn = job_.sfn; h.size = job_.size; }
+      stats_.jobs++; stats_.ok += h.ok; stats_.secs += h.secs; stats_.svc_secs += h.secs; stats_.grams += used; if (stats_.spool >= 0) stats_.spool = std::max(0.0, stats_.spool - used);
+      const bool E = cfg_.lang == "en"; const unsigned hh = h.secs / 3600, mm = h.secs / 60 % 60;
+      const std::string n = h.name.empty() ? E ? "This print" : "這次列印" : h.name.substr(0, h.name.rfind('.'));
+      if (h.ok) notice(E ? "Print finished" : "印完了", n + (E ? " took " + (hh ? fmtf("%u h ", hh) : "") + fmtf("%u min", mm) : "，花了 " + (hh ? fmtf("%u 小時 ", hh) : "") + fmtf("%u 分", mm)), false);
+      else if (h.why != "手動停止" && h.why != "印表機緊急停止") notice(E ? "Print did not finish" : "沒有印完", n + (E ? ": " + reason_en(h.why) : "：" + h.why), true);     // 自己按的停止不用通知；緊急停止另外會通知
+      if (wiz_.st == Wiz::Print) { if (!wiz_.result) wiz_.result = h.ok ? 1 : 2; }
+      else if (h.ok && pr.state().link == Link::Ok && cfg_.off_on && !cfg_.off_url.empty() && wiz_.st == Wiz::None) { off_pending_ = true; off_cool_ = 0; off_epoch_ = pr.state().epoch; }      // 校正還沒選好就不關
       hist_.insert(hist_.begin(), h); if (hist_.size() > 50) hist_.pop_back();
       hist_dirty_ = stats_dirty_ = true;
     }
@@ -560,7 +803,8 @@ void App::on_job(const JobEvent &e) {
     return;
   }
   std::lock_guard<std::mutex> l(m_);
-  job_ = JobInfo(); job_.active = true; job_.id = e.id;
+  job_ = JobInfo(); job_.active = true; job_.id = e.id; off_pending_ = false;
+  if (wiz_.st == Wiz::Print) wiz_.job = e.id;
   job_.started = plat.now(); job_.started_ms = plat.ms();
   if (e.type == JobEvent::Started) job_dirty_ = true;       // 新的列印，舊的取消紀錄作廢
   find_pending_ = true; find_restored_ = e.type == JobEvent::Found; find_tries_ = 0;
@@ -597,12 +841,13 @@ void App::find_job() {
   std::string key = sfn, nm, asked;
   { std::lock_guard<std::mutex> l(m_); if (next_size_ == size) { if (exact && lower(next_sfn_) == lower(sfn)) { asked = next_name_; key = next_sfn_; } } }
   // 標準模式只說得出檔名，不說資料夾。我們傳的檔案名字帶有雜湊，名字和大小都對才認定是它
-  if (!mine && pr.state().link == Link::Std) { std::string base = sfn; for (auto &c : base) c = toupper((unsigned char)c); if (base.size() > 6 && load_meta(meta_path(base, size), &nm)) { exact = true; key = base; } }
-  std::shared_ptr<GcodeMeta> m; if (exact) m = load_meta(meta_path(key, size), &nm);      // 不確定是哪個檔案就不顯示零件，免得停錯
+  if (!mine && pr.state().link == Link::Std) { std::string base = sfn; for (auto &c : base) c = toupper((unsigned char)c); if (base.size() > 6 && find_meta(base, size, &nm)) { exact = true; key = base; } }
+  std::shared_ptr<GcodeMeta> m; if (exact) m = find_meta(key, size, &nm);      // 不確定是哪個檔案就不顯示零件，免得停錯
   std::lock_guard<std::mutex> l(m_);
   if (!job_.active || job_.id != id) return;
   job_.sfn = key; job_.size = size; job_.meta = m; job_.exact = exact;
   job_.name = !nm.empty() ? nm : !asked.empty() ? asked : !lng.empty() ? lng : sfn;
+  job_.name = label(job_.name);
   if (started) {
     job_.started = started;
     const time_t n = plat.now();
@@ -610,10 +855,15 @@ void App::find_job() {
   }
   find_pending_ = false;
   save_job();
+  const float need = m ? grams_of(*m) : 0;
+  if (!mine && !find_restored_ && stats_.spool >= 0 && need > stats_.spool) {
+    const bool E = cfg_.lang == "en";
+    notice(E ? "Filament may run out" : "線材可能不夠", fmtf(E ? "This print needs %.0f g and the spool has about %.0f g left" : "這次要用 %.0f g，這捲大約只剩 %.0f g", need, stats_.spool), true);
+  }
 }
 
 std::string App::stats_str(const Stats &s) {
-  return fmtf("{\"jobs\":%u,\"ok\":%u,\"secs\":%.0f,\"grams\":%.1f,\"svc_secs\":%.0f,\"svc_at\":%lld}", (unsigned)s.jobs, (unsigned)s.ok, s.secs, s.grams, s.svc_secs, (long long)s.svc_at);
+  return fmtf("{\"jobs\":%u,\"ok\":%u,\"secs\":%.0f,\"grams\":%.1f,\"svc_secs\":%.0f,\"svc_at\":%lld,\"spool\":%.1f}", (unsigned)s.jobs, (unsigned)s.ok, s.secs, s.grams, s.svc_secs, (long long)s.svc_at, s.spool);
 }
 bool App::flush_records(bool now) {
   std::lock_guard<std::mutex> io(io_m_);
@@ -674,7 +924,7 @@ void App::tick() {
     // 只在確定印表機狀態時判斷：斷線又接回來還是同一件事，不重複通知；處理完再發生就是新的一次
     if (s.connected && (s.halted || (s.ready && s.link != Link::Unknown))) {
       bool push = false; const std::string a = attention(s, push), key = !push ? "" : s.runout ? a + fmtf("#%u", (unsigned)s.runouts) : a;
-      if (key != att_ && !key.empty()) notice("印表機需要你處理", a, true);
+      if (key != att_ && !key.empty()) notice(en() ? "The printer needs you" : "印表機需要你處理", a, true);
       att_ = key;
     }
   }
@@ -693,17 +943,30 @@ void App::tick() {
     std::lock_guard<std::mutex> g(flow_, std::adopt_lock);
     if (!bed_mode_) { pr.idle_cmd(fmtf("M7994 C%u Q", (unsigned)s.cal), 60000); pr.refresh(); bed_next_ = plat.ms() + 5000; }
   }
-  // 標準模式：上次傳到一半的檔案，閒置時刪掉，免得有人從印表機螢幕選到它
-  if (s.link == Link::Std && !up_.active && now >= left_next_ && idle_ready(why) && flow_.try_lock()) {
-    std::lock_guard<std::mutex> g(flow_, std::adopt_lock); std::string f;
-    left_next_ = now + 15000;
-    if (!up_.active && read_file(dir("partial.txt"), f, 64) && valid_sfn(f)) { const CmdResult r = pr.idle_cmd("M30 " + f, 10000); if (r.ok()) ::unlink(dir("partial.txt").c_str()); }
+  // 校正的測試件用完就刪：它會改印表機的參數，不能留著讓人從螢幕再印一次。一般的 Marlin 刪檔時不管有沒有剛開始的列印，
+  // 所以標準模式不在背景做，等使用者選完結果、上傳或按刪除時才刪
+  bool wiz, spent; { std::lock_guard<std::mutex> l(m_); wiz = wiz_.st == Wiz::Print && !job_.active && (wiz_.result || now - wiz_.at > 30000); spent = wiz_.st != Wiz::Print; }
+  if (spent && s.link == Link::Ok && !up_.active && now >= test_next_ && idle_ready(why) && flow_.try_lock()) {
+    std::lock_guard<std::mutex> g(flow_, std::adopt_lock); test_next_ = now + 15000;
+    { std::lock_guard<std::mutex> l(m_); spent = wiz_.st != Wiz::Print; }
+    if (spent && !up_.active && !::access(dir("test.txt").c_str(), F_OK) && clean_left(true)) { std::lock_guard<std::mutex> l(m_); files_ok_ = false; }
+  }
+  bool late; { std::lock_guard<std::mutex> l(m_); late = !retired_.empty(); }
+  if (late && !up_.active && now >= retire_next_ && flow_.try_lock()) {
+    std::lock_guard<std::mutex> g(flow_, std::adopt_lock); retire_next_ = now + 5000;
+    std::string f; { std::lock_guard<std::mutex> l(m_); if (!retired_.empty()) f = retired_.front(); }      // 拿到 flow_ 才選：剛才那個可能又開始重傳了
+    if (!f.empty() && !up_.active) retire(f);
   }
   // 上次傳檔若中途斷電，SD 卡可能還在我們手上：閒置時還回去
   if (s.sd == 2 && !up_.active && now >= sd_try_ && idle_ready(why) && flow_.try_lock()) {
     std::lock_guard<std::mutex> g(flow_, std::adopt_lock);
     if (!up_.active) { give_back_sd(); sd_try_ = plat.ms() + 15000; }
   }
+  if (wiz && s.job == Job::Idle && !up_.active && now >= wiz_next_ && idle_ready(why) && flow_.try_lock()) {
+    std::lock_guard<std::mutex> g(flow_, std::adopt_lock);
+    if (wiz_restore()) wiz_settle(); else wiz_next_ = plat.ms() + 5000;
+  }
+  if (wiz_unsaved_ && now >= wiz_next_) { if (!wiz_store()) wiz_next_ = now + 5000; }
   bool find, diff;
   { std::lock_guard<std::mutex> l(m_);
     if (job_.active) job_.cancelled = object_view(job_);
@@ -726,7 +989,9 @@ OpResult App::pause(uint32_t job) {
   const PState s = pr.state();
   if (s.job != Job::Printing) return {false, "目前沒有在列印"};
   if (job && job != s.job_id) return CHANGED;
-  return from(pr.pause_print(20000, s.job_id), "已暫停");
+  const CmdStatus st = pr.pause_print(20000, s.job_id); const PState n = pr.state();
+  if (st == CmdStatus::Offline && n.connected && n.ready) return {false, n.job == Job::Idle ? "已經印完或停止了，沒有需要暫停的列印" : "沒有暫停成功，請看目前的狀態再試一次"};
+  return from(st, "已暫停");
 }
 OpResult App::resume(uint32_t job) {
   const PState s = pr.state();
@@ -759,7 +1024,7 @@ OpResult App::object(int idx, bool cancel, uint32_t job) {
   if (!j.meta || idx < 0 || idx >= (int)j.meta->objects.size()) return {false, "找不到這個零件"};
   if (idx > 31 || !j.meta->objects[idx].cancellable) return {false, j.meta->from_comments ? "這個檔案沒有零件標記；請在 OrcaSlicer 的「其他」打開「物件排除」再切片" : "印表機最多只能單獨停止前 32 個零件"};
   const uint32_t bit = 1u << idx;
-  const std::string n = fmtf("第 %d 個零件「", idx + 1) + j.meta->objects[idx].name + "」";
+  const std::string &on = j.meta->objects[idx].name, n = fmtf("第 %d 個零件", idx + 1) + (on.empty() ? "" : "「" + on + "」");
   {
     std::lock_guard<std::mutex> l(m_);
     if (!job_.active || !job_.id || job_.id != j.id) return {false, "列印已經結束"};
@@ -841,6 +1106,20 @@ OpResult App::control(const std::string &op, const cJSON *b) {
     { std::lock_guard<std::mutex> l(m_); stats_.svc_secs = 0; stats_.svc_at = plat.now(); stats_dirty_ = true; }
     return {true, flush_now() ? "已記下這次保養" : "已記下這次保養，但還沒存進板子，會自動再試；暫時不要拔電"};
   }
+  if (op == "spool") {                            // 換上一捲線材，或不再記錄
+    const double v = jn(b, "grams", -2);
+    if (v != -1 && !(v >= 0 && v <= 20000)) return {false, "線材重量要在 0 到 20000 g"};
+    { std::lock_guard<std::mutex> l(m_); stats_.spool = v; stats_dirty_ = true; }
+    const std::string m = v < 0 ? "不再記錄線材用量" : "已記下線材重量"; return {true, m + (flush_now() ? "" : UNSAVED)};
+  }
+  if (op == "off_release") {
+    for (const uint64_t t = plat.ms(); !flow_.try_lock(); usleep(20000)) if (plat.ms() - t > 15000) return {false, "正在聯絡插座，請稍後再試"};
+    std::lock_guard<std::mutex> g(flow_, std::adopt_lock); { std::lock_guard<std::mutex> l(m_); off_pending_ = false; }
+    return off_hold_ ? off_release() : OpResult{true, "可以繼續使用印表機了"};
+  }
+  if (op == "still_idle") return pr.assume_idle() ? OpResult{true, "可以使用印表機了"} : OpResult{false, "印表機的狀態已經改變，請看最新的畫面"};
+  if (op == "off_cancel") { if (off_hold_) return {false, "已經要求插座關閉電源，來不及取消"}; std::lock_guard<std::mutex> l(m_); off_pending_ = false; return {true, "這次不會關掉插座"}; }
+  { std::lock_guard<std::mutex> l(m_); off_cool_ = 0; }                  // 還有人在操作：重新計時
   const uint32_t job = (uint32_t)std::max(0.0, std::min(4294967295.0, jn(b, "job", 0)));
   if (op == "pause") return pause(job);
   if (op == "resume") return resume(job);
@@ -873,6 +1152,9 @@ OpResult App::control(const std::string &op, const cJSON *b) {
   if (op == "sdtest") return active ? OpResult{false, "列印中不能做這個動作"} : sd_test();
   // 列印中的指令綁定這一次列印，其他的只有印表機確認閒置才會執行
   auto run = [&](const std::string &c, uint32_t ms = 8000) { return active ? pr.job_cmd(job, c, ms) : pr.idle_cmd(c, ms); };
+  // 閒置時也要輪到自己：不能在關插座的檢查做到一半時加熱
+  std::unique_lock<std::mutex> turn; std::string why;
+  if (!active && (op == "temp" || op == "speed" || op == "flow" || op == "fan")) { if (!flow_wait(why)) return {false, why}; turn = std::unique_lock<std::mutex>(flow_, std::adopt_lock); }
   if (op == "temp") {
     const double n = jn(b, "nozzle", -1), d = jn(b, "bed", -1);
     if (n < 0 && d < 0) return {false, "沒有指定溫度"};
@@ -895,7 +1177,6 @@ OpResult App::control(const std::string &op, const cJSON *b) {
     return from(run(fmtf("M290 Z%.2f", z)), z > 0 ? "噴頭抬高了一點" : "噴頭降低了一點");
   }
   if (active) return {false, "列印中不能做這個動作"};
-  std::string why;
   if (op == "plr_resume" || op == "plr_cancel") {
     if (!flow_wait(why)) return {false, why};
     std::lock_guard<std::mutex> g(flow_, std::adopt_lock);
@@ -909,9 +1190,23 @@ OpResult App::control(const std::string &op, const cJSON *b) {
     }
     return from(r, go ? "正在加熱並歸零，接著會從中斷的地方繼續印" : "已放棄上次的列印");
   }
+  if (op == "wiz_start") return wiz_start(b);
   if (!enter(why)) return {false, why};
   std::lock_guard<std::mutex> g(flow_, std::adopt_lock);
   if (op == "tune") return tune_set(b);
+  if (op == "wiz_pick") return wiz_pick(b);
+  if (op == "wiz_cancel") {
+    { std::lock_guard<std::mutex> l(m_); if (wiz_.st != Wiz::Choose || wiz_.id != (uint32_t)jn(b, "id", 0)) return {false, "校正已經換了一次，請看最新的畫面"}; }
+    wiz_drop(); clean_left(true); return {true, std::string("已結束校正，參數沒有改變") + (wiz_unsaved_ ? UNSAVED : "")};
+  }
+  if (op == "clean_left") return clean_now(js(b, "file"));
+  if (op == "off_now") {
+    const Settings c = settings(); std::string err;
+    if (c.off_url.empty()) return {false, "請先填插座的網址並儲存"};
+    const Platform::Push r = power_off(true, err);
+    if (r == Platform::Push::Retry) return {false, err + "；不確定插座有沒有收到。" + HALTED};
+    return r == Platform::Push::Ok ? OpResult{true, "已要求插座關閉電源"} : OpResult{false, err};
+  }
   if (op == "pid") {
     const int t = (int)jn(b, "temp", 210);
     if (t < 150 || t > 240) return {false, "校正溫度範圍是 150–240°C"};
@@ -967,7 +1262,7 @@ OpResult App::sd_test() {
   std::unique_ptr<uint32_t[]> w(new uint32_t[WR_CHUNK / 4]), rd(new uint32_t[WR_CHUNK / 4]);
   uint32_t seed = 0; plat.random((uint8_t *)&seed, sizeof seed);
   auto fill = [&](uint32_t off) { uint32_t x = (seed ^ (off + 1) * 2654435761u) | 1; for (size_t i = 0; i < WR_CHUNK / 4; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; w[i] = x; } };
-  const OpResult b = upload_begin("SD 卡測試.gcode", TOTAL * 2, TOTAL);      // 進度算寫和讀兩趟，空間只要一份
+  const OpResult b = upload_begin(SDTEST_NAME, TOTAL * 2, TOTAL, true);      // 進度算寫和讀兩趟，空間只要一份
   if (!b.ok) return b;
   Defer done{[this] { upload_drop(); }};
   // 失敗也一樣收尾；暫存檔刪不掉要說出來
@@ -1091,6 +1386,7 @@ std::string App::tune_json(OpResult &res) {
   if (!flow_wait(why)) { res.msg = why; return ""; }                       // 讀到一半不能開始校正
   std::lock_guard<std::mutex> g(flow_, std::adopt_lock);
   if (bed_mode_ || pr.state().cal) return "";
+  { std::lock_guard<std::mutex> l(m_); if (wiz_.dirty) return ""; }          // 讀到的會是測試用的值
   double v; bool b;
   std::string o = "{";
   auto num = [&](const char *k, bool have) { o += std::string(o.size() > 1 ? ",\"" : "\"") + k + "\":" + (have ? fmtf("%.3f", v) : "null"); };
@@ -1134,6 +1430,213 @@ OpResult App::tune_set(const cJSON *b) {
   if (cmds.empty()) return {false, "沒有要更改的項目"};
   for (auto &c : cmds) { const CmdResult r = pr.idle_cmd(c); if (!r.ok() || r.has("out of range")) return {false, std::string("只改了一部分，沒有存檔：") + r.why()}; }
   return save_settings_on_printer();
+}
+
+// ---------------------------------------------------------------- 校正精靈（共振補償、線性擠出）
+// 在鎖裡面才讀目前的內容，最後寫進去的一定是最新的；之前沒寫成功的重試不會蓋掉新的一次校正
+bool App::wiz_store() {
+  std::lock_guard<std::mutex> g(wiz_io_); Wiz w; { std::lock_guard<std::mutex> l(m_); w = wiz_; }
+  const bool ok = wiz_write(w); wiz_unsaved_ = !ok; return ok;
+}
+void App::wiz_drop() { { std::lock_guard<std::mutex> l(m_); wiz_ = Wiz(); } wiz_store(); }
+bool App::wiz_write(const Wiz &w) {
+  std::string o;
+  if (w.st != Wiz::None) {
+    o = fmtf("{\"id\":%u,\"kind\":%d,\"st\":%d,\"result\":%d,\"dirty\":%s,\"vals\":[", (unsigned)w.id, w.kind, (int)w.st, w.result, w.dirty ? "true" : "false");
+    for (size_t i = 0; i < w.vals.size(); i++) o += fmtf("%s%g", i ? "," : "", w.vals[i]);
+    o += "],\"old\":["; for (size_t i = 0; i < w.old.size(); i++) o += fmtf("%s%g", i ? "," : "", w.old[i]);
+    o += fmtf("],\"n\":%u,\"cmds\":[", (unsigned)w.cmds.size()); for (size_t i = 0; i < w.cmds.size(); i++) o += (i ? "," : "") + jstr(w.cmds[i]);
+    o += "]}";
+  }
+  return o.empty() ? !::unlink(dir("wizard.json").c_str()) || errno == ENOENT : write_file_atomic(dir("wizard.json"), o);
+}
+// 紀錄要完整才能照著還原：少了一條，測試用的數值就會留在印表機裡
+static bool wiz_whole(int kind, const std::vector<std::string> &c, size_t vals, size_t old) {
+  auto num = [](const std::string &s, const char *f, int n) { double a, b; char e; return sscanf(s.c_str(), f, &a, &b, &e) == n && std::isfinite(a) && (n < 2 || std::isfinite(b)); };
+  if (vals < 2 || old != (kind ? 1u : 2u)) return false;
+  if (kind) { double a; char k, e; return c.size() == 1 && sscanf(c[0].c_str(), "M900 %c%lf%c", &k, &a, &e) == 2 && (k == 'K' || k == 'L') && std::isfinite(a); }
+  return (c.size() == 2 || c.size() == 4) && num(c[0], "M593 X F%lf D%lf%c", 2) && num(c[1], "M593 Y F%lf D%lf%c", 2) && (c.size() == 2 || (num(c[2], "M201 X%lf Y%lf%c", 2) && num(c[3], "M204 P%lf T%lf%c", 2)));
+}
+void App::wiz_load() {
+  std::string t; struct stat sb;
+  if (::stat(dir("wizard.json").c_str(), &sb) && errno == ENOENT) return;
+  cJSON *o = read_file(dir("wizard.json"), t) ? cJSON_Parse(t.c_str()) : nullptr;
+  // 有紀錄但讀不出來：不知道原本的值，請印表機把存好的設定整份讀回來
+  auto lost = [&] { std::lock_guard<std::mutex> l(m_); wiz_ = Wiz(); wiz_.kind = 0; wiz_.st = Wiz::Print; wiz_.result = 2; wiz_.dirty = true; wiz_.cmds = {"M501"}; };
+  if (!o) return lost();
+  Wiz w; w.id = (uint32_t)jn(o, "id", 0); w.kind = (int)jn(o, "kind", 0) ? 1 : 0; w.st = (int)jn(o, "st", 0) == Wiz::Choose ? Wiz::Choose : Wiz::Print; w.dirty = jb(o, "dirty", true); w.at = plat.ms(); w.result = w.st == Wiz::Choose ? 1 : (int)jn(o, "result", 0);
+  auto each = [&](const char *k, auto f) { if (const cJSON *a = cJSON_GetObjectItemCaseSensitive(o, k)) for (const cJSON *v = a->child; v; v = v->next) f(v); };
+  each("vals", [&](const cJSON *v) { w.vals.push_back((float)v->valuedouble); }); each("old", [&](const cJSON *v) { w.old.push_back((float)v->valuedouble); });
+  each("cmds", [&](const cJSON *v) { if (cJSON_IsString(v)) w.cmds.push_back(v->valuestring); });
+  const bool whole_n = jn(o, "n", 0) == (double)w.cmds.size();      // 少了幾條也看得出來
+  cJSON_Delete(o);
+  if (!w.id || !whole_n || !wiz_whole(w.kind, w.cmds, w.vals.size(), w.old.size())) return lost();
+  std::lock_guard<std::mutex> l(m_); wiz_ = w;
+}
+// 測試件結束（或停止、板子重開）之後把參數改回去。檔案結尾也有同樣的指令，重複做沒有關係
+bool App::wiz_restore() {
+  std::vector<std::string> c; { std::lock_guard<std::mutex> l(m_); if (!wiz_.dirty) return true; c = wiz_.cmds; }
+  for (auto &x : c) {
+    CmdResult r = pr.idle_cmd(x, 15000);
+    if (x == "M501" && has_unsupported(r)) r = pr.idle_cmd("M502", 15000);      // 沒有存檔功能的印表機：開機時用的就是預設值
+    if (!r.ok()) return false;
+  }
+  // 「已經還原」要先寫進板子才算數，否則重開之後會再還原一次，蓋掉之後選好的值
+  std::lock_guard<std::mutex> g(wiz_io_); Wiz w; { std::lock_guard<std::mutex> l(m_); w = wiz_; }
+  w.dirty = false; if (!wiz_write(w)) return false;
+  std::lock_guard<std::mutex> l(m_); wiz_.dirty = false; return true;
+}
+void App::wiz_settle(bool now) {
+  bool drop;
+  {
+    std::lock_guard<std::mutex> l(m_);
+    if (wiz_.st != Wiz::Print || wiz_.dirty || job_.active || (!wiz_.result && !now && plat.ms() - wiz_.at <= 30000)) return;
+    drop = wiz_.result == 2 || wiz_.vals.size() < 2; if (!drop) wiz_.st = Wiz::Choose;
+  }
+  if (drop) wiz_drop(); else wiz_store();
+}
+OpResult App::wiz_start(const cJSON *b) {
+  const Settings lim = settings(); const std::string kind = js(b, "kind"); std::string why;
+  if (kind != "shaper" && kind != "advance") return {false, "不支援的操作"};
+  TestPrint t; t.kind = kind == "advance" ? TestPrint::Advance : TestPrint::Shaper; const bool la = t.kind == TestPrint::Advance;
+  t.nozzle = (int)jn(b, "nozzle", 210); t.bed = (int)jn(b, "bed", 55); t.fan = (int)jn(b, "fan", 100); t.bowden = jb(b, "bowden", false);
+  if (!area(t.bed_x, t.bed_y)) return {false, "不知道床面多大。請先到「設定」填床面的寬和深，才能印測試件"};
+  { const PState g = pr.state(); if (g.area_x > 0) t.bed_x = std::min(t.bed_x, g.area_x); if (g.area_y > 0) t.bed_y = std::min(t.bed_y, g.area_y); }      // 設定可能是上一台印表機的，以小的為準
+  if (t.nozzle < 180 || t.nozzle > lim.nozzle_max) return {false, fmtf("噴頭溫度要在 180 到 %d°C", lim.nozzle_max)};
+  if (t.bed < 0 || t.bed > lim.bed_max) return {false, fmtf("熱床最高 %d°C（可以在「設定」改）", lim.bed_max)};
+  if (t.fan < 0 || t.fan > 100) return {false, "風扇範圍是 0–100%"};
+  const double lo = jn(b, "lo", la ? 0 : 20), hi = jn(b, "hi", la ? t.bowden ? 1.2 : .12 : 80);
+  if (la ? lo < 0 || hi > 2 || hi - lo < .0119 : lo < 16 || hi > 200 || hi < lo * 1.05) return {false, "測試範圍不正確"};
+  t.vals = test_values(t.kind, lo, hi);
+  std::vector<float> old;
+  {
+    if (!enter(why)) return {false, why};
+    std::lock_guard<std::mutex> g(flow_, std::adopt_lock);
+    if (!clean_left(true)) return {false, "上一次的測試檔還刪不掉，請確認印表機的 SD 卡已插好、沒有防寫"};      // 它會改參數，不能留著沒人管
+    double x, y, d, e; char slot;
+    // 測試件的座標從床面左前角算起；三角洲這類原點在中央的不能用
+    { const PState g = pr.state(); bool fit = g.zero_origin;
+      if (!fit && !g.other_origin) { const CmdResult r = pr.idle_cmd("M211"); double X, Y; fit = r.ok() && field(r, "Min:", 'X', x) && field(r, "Min:", 'Y', y) && field(r, "Max:", 'X', X) && field(r, "Max:", 'Y', Y) && x > -30 && x < 5 && y > -30 && y < 5 && X >= t.bed_x - 5 && Y >= t.bed_y - 5; }
+      if (!fit) return {false, "印表機的座標原點不在床面左前角，或範圍比設定的床面小，不能印測試件"}; }
+    if (la) {
+      const CmdResult r = pr.idle_cmd("M900"); if (!r.ok() && !has_unsupported(r)) return from(r, "");
+      if (!adv_k(r, x, slot)) return {false, "這台印表機的韌體沒有開啟線性擠出（LIN_ADVANCE）"};
+      t.k_letter = slot == '1' ? 'L' : 'K'; t.restore = {fmtf("M900 %c%.3f", t.k_letter, x)}; old = {(float)x};
+    }
+    else {
+      CmdResult r = pr.idle_cmd("M593"); if (!r.ok() && !has_unsupported(r)) return from(r, "");
+      if (!field(r, "M593 X", 'F', x) || !field(r, "M593 X", 'D', d) || !field(r, "M593 Y", 'F', y) || !field(r, "M593 Y", 'D', e)) return {false, "這台印表機的韌體沒有開啟 X、Y 的共振補償（INPUT_SHAPING）"};
+      t.restore = {fmtf("M593 X F%.2f D%.3f", x, d), fmtf("M593 Y F%.2f D%.3f", y, e)}; old = {(float)x, (float)y};
+      double ax, ay, ap, at;
+      r = pr.idle_cmd("M201"); const bool a = r.ok() && field(r, "M201", 'X', ax) && field(r, "M201", 'Y', ay) && ax > 0 && ay > 0;
+      r = pr.idle_cmd("M204"); t.accel = a && r.ok() && field(r, "M204", 'P', ap) && field(r, "M204", 'T', at) && ap > 0 && at > 0;
+      if (t.accel) { t.restore.push_back(fmtf("M201 X%.0f Y%.0f", ax, ay)); t.restore.push_back(fmtf("M204 P%.0f T%.0f", ap, at)); }
+    }
+    const PState s = pr.state(); t.mesh = s.link == Link::Std || s.leveling;
+  }
+  int64_t bytes = 0;
+  if (!test_print(t, [&](const std::string &l) { bytes += l.size() + 1; return true; }, why)) return {false, why};
+  const OpResult u = upload_begin(la ? ADVANCE_NAME : SHAPER_NAME, bytes, -1, true);
+  if (!u.ok) return u;
+  Defer end{[this] { upload_abort(); }};
+  if (!test_print(t, [&](const std::string &l) { return upload_write((l + "\n").c_str(), l.size() + 1); }, why)) return {false, upload_why()};
+  // 先記好怎麼還原，才開始印
+  const std::string file = la ? ADVANCE_NAME : SHAPER_NAME;
+  if (!write_file_atomic(dir("test.txt"), up_.serial ? std_sfn(file) : file)) return {false, "板子的內部儲存寫不進去，沒有開始校正"};
+  left_read();      // 印完要刪掉的檔案
+  Wiz w; do plat.random((uint8_t *)&w.id, sizeof w.id); while (!w.id);
+  w.kind = la; w.st = Wiz::Print; w.dirty = true; w.vals = t.vals; w.old = old; w.cmds = t.restore; w.at = plat.ms();
+  { std::lock_guard<std::mutex> l(m_); wiz_ = w; }
+  if (!wiz_store()) { wiz_drop(); return {false, "板子的內部儲存寫不進去，沒有開始校正"}; }
+  end.on = false; wiz_own_ = true; const OpResult f = upload_finish(true); wiz_own_ = false;
+  { std::lock_guard<std::mutex> l(m_); wiz_.at = plat.ms(); }
+  if (!f.ok) { if (pr.state().job == Job::Idle && !job().active) wiz_drop(); return f; }
+  return {true, la ? "開始印測試線，大約 5 分鐘" : "開始印測試塔，大約 25 分鐘"};
+}
+OpResult App::wiz_pick(const cJSON *b) {
+  Wiz w; { std::lock_guard<std::mutex> l(m_); w = wiz_; }
+  if (w.st != Wiz::Choose || w.id != (uint32_t)jn(b, "id", 0)) return {false, w.st == Wiz::Choose ? "校正已經換了一次，請看最新的畫面" : "目前沒有要選的校正結果"};
+  auto at = [&](const char *k, float &v) { const double i = jn(b, k, -1); if (i < 0 || i >= w.vals.size() || i != std::floor(i)) return false; v = w.vals[(size_t)i]; return true; };
+  std::string j; float v;
+  if (w.kind) { if (at("k", v)) j = fmtf("{\"k\":%.3f}", v); }
+  else { if (at("x", v)) j = fmtf("\"fx\":%.1f", v); if (at("y", v)) j += (j.empty() ? "" : ",") + fmtf("\"fy\":%.1f", v); if (!j.empty()) j = "{" + j + "}"; }
+  if (j.empty()) return {false, "請先選一段"};
+  cJSON *o = cJSON_Parse(j.c_str()); OpResult r = tune_set(o); cJSON_Delete(o);
+  if (r.ok) { wiz_drop(); clean_left(true); if (wiz_unsaved_) r.msg += UNSAVED; }
+  return r;
+}
+
+// 印完、降溫、沒有人操作一段時間後，關掉智慧插座。由通知工作每秒呼叫，會等網路
+void App::off_tick() {
+  std::string why, err; uint32_t ep;
+  const PState s = pr.state(); const uint64_t now = plat.ms();
+  if (off_hold_) {                               // 已經送出，等它真的斷電
+    if (!flow_.try_lock()) return;
+    std::lock_guard<std::mutex> g(flow_, std::adopt_lock);
+    if (!off_hold_) return;
+    auto still = [&] { const PState p = pr.state(); return p.connected && p.halted && p.epoch == off_hold_epoch_; };      // 印表機還停在停機狀態，不可能在列印
+    if (!still()) { off_release(); return; }     // 斷電、重開或斷線了：到此為止，不會再送
+    if (!off_told_ && now - off_at_ >= off_gone_ms) {
+      off_told_ = true;
+      notice(en() ? "Could not turn off the plug" : "插座沒有關掉", en() ? "The plug was asked to turn off, but the printer still has power. Check the plug. The printer is halted, so it is safe to switch it off by hand" : "已要求插座關閉電源，但印表機還有電。請檢查插座。印表機已停機，可以直接關掉它的電源", true);
+    }
+    return;
+  }
+  { std::lock_guard<std::mutex> l(m_); if (!off_pending_) return; if (!cfg_.off_on || cfg_.off_url.empty()) { off_pending_ = false; return; } ep = off_epoch_; }
+  const bool ok = idle_ready(why) && !up_.active && !maint_ && s.has_temp && now - std::min<uint64_t>(now, s.temp_at) < 30000 && s.nozzle < 50 && s.nozzle_set == 0 && s.bed_set == 0;
+  {
+    std::lock_guard<std::mutex> l(m_);
+    if (s.epoch != ep) { off_pending_ = false; return; }                // 已經有人關過或重開過印表機
+    if (!ok) { off_cool_ = 0; return; }
+    if (!off_cool_) off_cool_ = now;
+    if (now - off_cool_ < off_wait_ms) return;
+  }
+  if (!flow_.try_lock()) return;
+  std::lock_guard<std::mutex> g(flow_, std::adopt_lock);
+  const Platform::Push r = power_off(false, err);
+  if (r != Platform::Push::Rejected) return;
+  { std::lock_guard<std::mutex> l(m_); off_cool_ = 0; if (off_sent_) off_pending_ = false; }      // 還沒送出就不成立：重新計時。插座連不上就不再試
+  if (off_sent_) notice(en() ? "Could not turn off the plug" : "插座沒有關掉", err, true);
+}
+
+// 現在就問溫度，不用之前的。溫度回報沒有檢查碼，所以要連續兩次都是冷的
+bool App::cold(std::string &why) {
+  for (int i = 0; i < 2; i++) {
+    const uint64_t t = plat.ms(); const CmdResult r = pr.cmd("M105", 5000); const PState s = pr.state();
+    if (!r.ok() || !s.has_temp || s.temp_at < t) why = "讀不到目前的溫度，沒有關電源";
+    else if (!(s.nozzle < 50)) why = "噴頭還沒降到 50°C 以下，先不要關電源";
+    else if (s.nozzle_set > 0 || s.bed_set > 0) why = "印表機正在加熱，沒有關電源";
+    else continue;
+    return false;
+  }
+  return true;
+}
+// 需持有 flow_。關插座之前先讓印表機停機：由韌體自己確認沒有在列印、沒有在加熱，然後馬上停機（M7992），中間插不進別的動作。
+// 停機後從螢幕也不能開始列印，要重開才會恢復，所以插座多久才斷電都不會切斷列印。一般的 Marlin 做不到，不提供。
+// 只送一次，不自動重送。回傳 Rejected 表示沒有關
+Platform::Push App::power_off(bool manual, std::string &err) {
+  off_sent_ = false;
+  if (pr.state().link != Link::Ok || !sd_.usable()) { err = "標準模式不能確保不會切斷列印，所以不能從這裡關電源"; return Platform::Push::Rejected; }
+  if (!pr.refresh()) { err = "印表機沒有回應"; return Platform::Push::Rejected; }
+  if (!idle_raw(err) || !cold(err)) return Platform::Push::Rejected;
+  std::string url; { std::lock_guard<std::mutex> l(m_); url = cfg_.off_url; }
+  if (!plat.reach(url, err)) { off_sent_ = true; return Platform::Push::Rejected; }      // 插座不在線上就不要停機
+  flush_records(true);                           // 這塊板子可能也接在同一個插座上
+  { std::lock_guard<std::mutex> l(m_); if (cfg_.off_url != url || (!manual && (!off_pending_ || !cfg_.off_on))) { err = "已取消"; return Platform::Push::Rejected; } }
+  off_told_ = false; off_at_ = plat.ms(); off_hold_epoch_ = pr.state().epoch; off_hold_ = true;
+  auto halted = [&] { const PState p = pr.state(); return p.halted && p.epoch == off_hold_epoch_; };
+  const CmdResult c = pr.idle_cmd("M7992", 8000);
+  // 只有印表機說這個要求做完了、接著停機，才算是自己要求的停機。別的原因停機是緊急狀況，不能當成可以關電源
+  if (c.ok()) for (const uint64_t e = plat.ms() + 5000; plat.ms() < e && !halted() && pr.state().epoch == off_hold_epoch_;) usleep(20000);
+  if (!c.ok() || !halted()) { off_hold_ = false; err = c.ok() ? "印表機沒有確認停機，沒有關電源" : c.why(); return Platform::Push::Rejected; }
+  off_sent_ = true;
+  const Platform::Push r = plat.fetch(url, err); off_at_ = plat.ms();
+  if (r == Platform::Push::Rejected) { off_release(); err += std::string("。") + HALTED; }
+  return r;
+}
+OpResult App::off_release() {
+  off_hold_ = false; { std::lock_guard<std::mutex> l(m_); off_pending_ = false; }
+  return {true, pr.state().halted ? HALTED : "可以繼續使用印表機了"};
 }
 
 // ---------------------------------------------------------------- 紙片校正 Z、四角調平
@@ -1233,17 +1736,33 @@ std::string App::state_json() {
   BedView v; { std::lock_guard<std::mutex> l(m_); v = bed_view_; }
   if (v.mode) o += fmtf(",\"bed\":{\"mode\":\"%s\",\"gen\":%d,\"rev\":%d,\"z\":%.2f,\"coarse\":%.2f}", v.mode == (int)Bed::ZCal ? "zcal" : "tram", (int)v.gen, (int)v.rev, v.z / 100.0, v.coarse / 100.0);
   if (s.link == Link::Std) o += ",\"std\":true";
+  if (s.unsure) o += ",\"unsure\":true";
+  { std::lock_guard<std::mutex> l(m_); const std::string f = left_name(s.link); if (!f.empty() && !up_.active) o += ",\"left\":" + jstr(f); }      // ?：紀錄讀不到
+
   { float X, Y; area(X, Y); const Settings c = settings(); o += fmtf(",\"area\":[%.0f,%.0f],\"limits\":[%d,%d]", X, Y, c.nozzle_max, c.bed_max); }
   if (s.recover) o += ",\"recover\":true";
   if (s.plr) o += ",\"plr\":true";
+  {
+    std::lock_guard<std::mutex> l(m_);
+    if (stats_.spool >= 0) o += fmtf(",\"spool\":%.1f", stats_.spool);
+    if (stats_.spool >= 0 && j.active && j.meta && grams_of(*j.meta) > stats_.spool) o += ",\"short\":true";      // 用量印完才扣，所以直接和整份比
+    if (off_hold_) { if (s.halted) o += off_told_ ? ",\"off_wait\":2" : ",\"off_wait\":1"; }      // 2：該斷電卻沒有
+    else if (off_pending_ && s.job == Job::Idle) o += fmtf(",\"off_in\":%d", off_cool_ ? (int)std::max<int64_t>(0, (int64_t)(off_cool_ + off_wait_ms - plat.ms()) / 1000) : -1);
+    if (wiz_.st != Wiz::None) {
+      o += fmtf(",\"wiz\":{\"id\":%u,\"kind\":\"%s\",\"state\":\"%s\",\"unsure\":%s,\"vals\":[", (unsigned)wiz_.id, wiz_.kind ? "advance" : "shaper", wiz_.st == Wiz::Choose ? "choose" : wiz_.result ? "restore" : "print", wiz_.result == 1 ? "false" : "true");
+      for (size_t i = 0; i < wiz_.vals.size(); i++) o += fmtf("%s%g", i ? "," : "", wiz_.vals[i]);
+      o += "],\"old\":["; for (size_t i = 0; i < wiz_.old.size(); i++) o += fmtf("%s%g", i ? "," : "", wiz_.old[i]);
+      o += "]}";
+    }
+  }
   if (!j.active && s.job == Job::Idle) { std::lock_guard<std::mutex> l(m_); if (!hist_.empty()) o += ",\"last\":" + hist_item(hist_[0]); }
   {
     std::lock_guard<std::mutex> l(m_);
-    if (up_.active) o += fmtf(",\"upload\":{\"received\":%u,\"total\":%lld,\"name\":", (unsigned)up_.received, (long long)up_.expected) + jstr(up_.name) + "}";
+    if (up_.active) o += fmtf(",\"upload\":{\"received\":%u,\"total\":%lld,\"name\":", (unsigned)up_.received, (long long)up_.expected) + jstr(label(up_.name)) + "}";
   }
   if (j.active && (!s.job_id || j.id == s.job_id)) {      // 剛換了一次列印：等兩邊一致再顯示，不能把舊的零件圖配上新的列印
     const int layer = job_layer(j, s);
-    o += ",\"print\":{\"name\":" + jstr(j.name.empty() ? "讀取檔名中" : j.name) + ",\"file\":" + jstr(j.sfn);
+    o += ",\"print\":{\"name\":" + jstr(j.name) + ",\"file\":" + jstr(j.sfn);
     o += fmtf(",\"pos\":%u,\"size\":%u,\"progress\":%.4f,\"elapsed\":%u,\"remaining_min\":%d,\"layer\":%d,\"layers\":%d,\"object\":%d,\"cancelled\":[",
       (unsigned)s.pos, (unsigned)s.size, s.size ? (double)s.pos / s.size : 0.0, (unsigned)((plat.ms() - j.started_ms) / 1000), job_remaining_min(j, s),
       layer + 1, j.meta ? (int)j.meta->layers.size() : 0, j.meta ? j.meta->obj_at(s.pos) : -1);
@@ -1290,9 +1809,10 @@ std::string App::files_json(bool refresh, OpResult &r) {
   if (refresh || !have) refresh_files(r);
   std::lock_guard<std::mutex> l(m_);
   std::string o = fmtf("{\"fresh\":%s,\"note\":", r.ok ? "true" : "false") + jstr(r.msg) + ",\"files\":[";
-  for (size_t i = 0; i < files_.size(); i++) {
-    auto &f = files_[i];
-    o += (i ? ",{\"file\":" : "{\"file\":") + jstr(f.sfn) + ",\"name\":" + jstr(f.name) + fmtf(",\"size\":%u,\"meta\":%s,\"est\":%u,\"objects\":%d}", (unsigned)f.size, f.has_meta ? "true" : "false", (unsigned)f.est, f.objects);
+  bool any = false;
+  for (auto &f : files_) {
+    if (no_print(f.sfn)) continue;                // 清單可能是之前讀的
+    o += (any ? ",{\"file\":" : "{\"file\":") + jstr(f.sfn) + ",\"name\":" + jstr(f.name) + fmtf(",\"size\":%u,\"meta\":%s,\"est\":%u,\"objects\":%d}", (unsigned)f.size, f.has_meta ? "true" : "false", (unsigned)f.est, f.objects); any = true;
   }
   return o + "]}";
 }
@@ -1307,7 +1827,7 @@ void App::load_history() {
   if (!read_file(dir("stats.json"), t)) return;
   if (cJSON *o = cJSON_Parse(t.c_str())) {
     stats_.jobs = (uint32_t)jn(o, "jobs", 0); stats_.ok = (uint32_t)jn(o, "ok", 0); stats_.secs = jn(o, "secs", 0); stats_.grams = jn(o, "grams", 0);
-    stats_.svc_secs = jn(o, "svc_secs", 0); stats_.svc_at = (time_t)jn(o, "svc_at", 0);
+    stats_.svc_secs = jn(o, "svc_secs", 0); stats_.svc_at = (time_t)jn(o, "svc_at", 0); stats_.spool = jn(o, "spool", -1);
     cJSON_Delete(o);
   }
 }
@@ -1322,18 +1842,19 @@ std::string App::history_json() {
   return o + "]";
 }
 
-std::string App::last_result() { std::lock_guard<std::mutex> l(m_); return hist_.empty() ? "還沒有紀錄" : hist_[0].ok ? "完成" : hist_[0].why.empty() ? "沒有印完" : hist_[0].why; }
+std::string App::last_result() { std::lock_guard<std::mutex> l(m_); if (cfg_.lang == "en") return hist_.empty() ? "No prints yet" : hist_[0].ok ? "Finished" : reason_en(hist_[0].why); return hist_.empty() ? "還沒有紀錄" : hist_[0].ok ? "完成" : hist_[0].why.empty() ? "沒有印完" : hist_[0].why; }
 
 // ---------------------------------------------------------------- 手機通知
 std::string App::attention(const PState &s, bool &push) const {
-  push = true;
-  if (!s.connected) return "";
-  if (s.halted) return "印表機已停機" + (s.error.empty() ? std::string() : "：" + s.error) + "。請把印表機關機再開機";
-  if (s.panel_wait) return "印表機停下來等人處理（可能是換線或線材用完），請看印表機螢幕";
-  if (s.fil != Fil::None && s.runout) return "線材用完了，列印已暫停，等你換線";
-  if (s.plr && s.job == Job::Idle && !s.recover) return "斷電前的列印沒印完，等你決定要不要接著印";
+  push = true; const bool E = en();
+  if (!s.connected || (s.halted && off_hold_)) return "";      // 關插座之前的停機是自己要求的
+  if (s.halted && s.off_done) return E ? "The printer halted because it was asked to power off, but the plug was not turned off. Turn the printer off and on again" : "印表機照關電源的要求停機了，但插座沒有關。請把印表機關機再開機";
+  if (s.halted) return E ? "The printer has halted" + (s.error.empty() ? std::string() : ": " + s.error) + ". Turn it off and on again" : "印表機已停機" + (s.error.empty() ? std::string() : "：" + s.error) + "。請把印表機關機再開機";
+  if (s.panel_wait) return E ? "The printer is waiting for someone (filament change or runout). Check its screen" : "印表機停下來等人處理（可能是換線或線材用完），請看印表機螢幕";
+  if (s.fil != Fil::None && s.runout) return E ? "Out of filament. The print is paused until you load more" : "線材用完了，列印已暫停，等你換線";
+  if (s.plr && s.job == Job::Idle && !s.recover) return E ? "A print was cut off by a power loss. Decide whether to resume it" : "斷電前的列印沒印完，等你決定要不要接著印";
   push = false;                                 // 自己按的換線，人就在旁邊
-  if (s.fil == Fil::Heat || s.fil == Fil::Insert || s.fil == Fil::Ask) return "正在換線，等你完成下一步";
+  if (s.fil == Fil::Heat || s.fil == Fil::Insert || s.fil == Fil::Ask) return E ? "Filament change is waiting for your next step" : "正在換線，等你完成下一步";
   return "";
 }
 void App::note_config(const Settings &s) {      // 需持有 m_，寫設定和換通知對象才會一致
@@ -1352,9 +1873,10 @@ void App::notice(const std::string &title, const std::string &body, bool urgent)
   notes_.push_back({title, body, urgent, 0, 0});
 }
 Platform::Push App::send_notice(const NoteTo &to, const std::string &title, const std::string &body, bool urgent, std::string &err) {
-  return plat.push(to.server, "{\"topic\":" + jstr(to.topic) + ",\"title\":" + jstr(to.name + "：" + title) + ",\"message\":" + jstr(body) + fmtf(",\"priority\":%d}", urgent ? 4 : 3), err);
+  return plat.push(to.server, "{\"topic\":" + jstr(to.topic) + ",\"title\":" + jstr(to.name + (en() ? ": " : "：") + title) + ",\"message\":" + jstr(body) + fmtf(",\"priority\":%d}", urgent ? 4 : 3), err);
 }
 void App::notify_tick() {
+  off_tick();
   Notice n; NoteTo to; uint32_t gen;
   {
     std::lock_guard<std::mutex> l(note_m_);
@@ -1373,7 +1895,7 @@ OpResult App::notify_test() {
   NoteTo to; { std::lock_guard<std::mutex> l(note_m_); to = note_to_; }
   std::string err;
   if (!to.on) return {false, "請先打開手機通知並儲存"};
-  if (send_notice(to, "測試通知", "收到這則就表示設定好了", false, err) != Platform::Push::Ok) return {false, "通知沒有送出：" + err};
+  if (send_notice(to, en() ? "Test" : "測試通知", en() ? "If you can read this, notifications work" : "收到這則就表示設定好了", false, err) != Platform::Push::Ok) return {false, "通知沒有送出：" + err};
   return {true, "已送出測試通知，請看手機"};
 }
 

@@ -37,9 +37,18 @@ std::string pretty_object_name(const std::string &raw) {
   return trim(s);
 }
 
+// 行首的行號：N 加數字，後面不一定有空格（例如 N2G1X50）
+static const char *skip_number(const char *s) {
+  if (*s != 'N' || !(s[1] >= '0' && s[1] <= '9')) return s;
+  for (s++; *s >= '0' && *s <= '9'; s++) {}
+  while (*s == ' ' || *s == '\t') s++;
+  return s;
+}
+
 int serial_line(const char *s, std::string &out, std::string &why) {
   while (*s == ' ' || *s == '\t') s++;
-  if (*s == 'N') { while (*s && *s != ' ') s++; while (*s == ' ') s++; }      // 自己會重新編號
+  s = skip_number(s);                            // 自己會重新編號
+  if (*s == 'N') { why = "有一行的行號看不懂：" + std::string(s, strnlen(s, 30)); return -1; }
   out = s;
   char *e; const long code = strtol(s + 1, &e, 10);
   const bool m = *s == 'M' && e != s + 1, text = m && (code == 117 || code == 118);
@@ -74,30 +83,30 @@ uint32_t parse_duration(const char *s) {
   return t;
 }
 
-GcodeScanner::GcodeScanner(Sink sink) : sink_(std::move(sink)) { buf_.reserve(LINE_MAX_ + 1); obuf_.reserve(4096 + LINE_MAX_); }
+GcodeScanner::GcodeScanner(Sink sink) : sink_(std::move(sink)) { buf_.reserve(LINE_MAX_ + 1); }
 
-bool GcodeScanner::out(const char *s, size_t n) {
+bool GcodeScanner::out(size_t n) {
   if (!ok_) return false;
-  if (lines) return true;                 // 註解與超長的設定行不送
-  m_.bytes += n;
-  obuf_.append(s, n);
-  if (obuf_.size() >= 4096) { ok_ = sink_(obuf_.data(), obuf_.size()); obuf_.clear(); }
+  if (!lines) m_.bytes += n;              // 內容在 write() 一開始就整塊交出去了，這裡只算位置
   return ok_;
 }
 
 bool GcodeScanner::write(const char *d, size_t len) {
+  if (!lines && ok_ && len) ok_ = sink_(d, len);
   size_t i = 0;
   while (i < len && ok_) {
     const char *nl = (const char *)memchr(d + i, '\n', len - i);
     const size_t n = nl ? (size_t)(nl - (d + i)) : len - i;
     if (raw_line_) {                       // 超長的行（通常是設定註解）原樣轉送
-      out(d + i, n + (nl ? 1 : 0));
+      out(n + (nl ? 1 : 0));
       if (nl) raw_line_ = false;
     }
     else if (buf_.size() + n > LINE_MAX_) {
-      if (lines && buf_[buf_.find_first_not_of(" \t") == std::string::npos ? 0 : buf_.find_first_not_of(" \t")] != ';') { bad = "有一行指令太長"; return ok_ = false; }
-      out(buf_.data(), buf_.size()); buf_.clear();
-      out(d + i, n + (nl ? 1 : 0));
+      size_t k = buf_.find_first_not_of(" \t"); char c = k == std::string::npos ? 0 : buf_[k];      // 只有註解可以這麼長；第一個字可能還在這次收到的這一塊裡
+      for (size_t j = 0; !c && j < n; j++) if (d[i + j] != ' ' && d[i + j] != '\t') c = d[i + j];
+      if (lines && c != ';') { bad = "有一行指令太長"; return ok_ = false; }
+      out(buf_.size()); buf_.clear();
+      out(n + (nl ? 1 : 0));
       raw_line_ = !nl;
     }
     else {
@@ -111,7 +120,6 @@ bool GcodeScanner::write(const char *d, size_t len) {
 
 bool GcodeScanner::finish() {
   if (!buf_.empty()) { line(&buf_[0], buf_.size(), false); buf_.clear(); }
-  if (ok_ && !obuf_.empty()) { ok_ = sink_(obuf_.data(), obuf_.size()); obuf_.clear(); }
   if (!m_.layers.empty()) {
     uint16_t first = 0xFFFF;
     for (auto &l : m_.layers) if (l.rem_min != 0xFFFF) { first = l.rem_min; break; }
@@ -168,8 +176,7 @@ bool GcodeScanner::line(char *s, size_t n, bool nl) {
     else if (k < 0) ok_ = false;
     return ok_;
   }
-  if (!out(s, n)) return false;
-  return nl ? out("\n", 1) : true;
+  return out(n + (nl ? 1 : 0));
 }
 
 static bool cmt(const char *s, const char *k, const char **v) {
@@ -232,19 +239,35 @@ void GcodeScanner::comment(const char *s, size_t n) {
   }
 }
 
-// 找參數字母，傳回其數值；遇到註解就停
-static bool arg(const char *s, char L, float *v) {
-  for (; *s && *s != ';'; s++)
-    if (*s == L) {
-      char *e; const float f = strtof(s + 1, &e);
-      if (e == s + 1) return false;
-      *v = f; return true;
-    }
-  return false;
+// 讀一個十進位數。ESP32 沒有倍精度硬體，strtof 很慢；7 位數以內用整數相除，結果和 strtof 完全一樣
+static bool num(const char *s, const char **end, float *v) {
+  static const float P[] = {1, 1e1f, 1e2f, 1e3f, 1e4f, 1e5f, 1e6f, 1e7f};
+  const char *p = s; while (*p == ' ') p++;
+  const bool neg = *p == '-'; if (*p == '-' || *p == '+') p++;
+  uint32_t m = 0; int n = 0, frac = 0, any = 0;
+  for (; *p >= '0' && *p <= '9'; p++, any = 1) if (m || *p != '0') { m = m * 10 + (*p - '0'); if (++n > 7) goto slow; }
+  if (*p == '.') for (p++; *p >= '0' && *p <= '9'; p++, any = 1) { m = m * 10 + (*p - '0'); if (m && ++n > 7) goto slow; if (++frac > 7) goto slow; }
+  if (!any) return false;
+  *v = frac ? m / P[frac] : (float)m; if (neg) *v = -*v;
+  *end = p; return true;
+slow: char *e; *v = strtof(s, &e); *end = e; return e != s;
 }
+// 一次讀完整行的參數，不用每個字母都從頭找一遍。同一個字母以第一次出現的為準，遇到註解就停
+struct Args {
+  float v[26]; uint32_t seen = 0, have = 0;
+  explicit Args(const char *s) {
+    while (*s && *s != ';') {
+      const char c = *s++; if (c < 'A' || c > 'Z') continue;
+      const int i = c - 'A'; float x; const char *e;
+      if (num(s, &e, &x)) { if (!(seen >> i & 1)) { v[i] = x; have |= 1u << i; } s = e; }
+      seen |= 1u << i;
+    }
+  }
+  bool operator()(char L, float *to) const { const int i = L - 'A'; if (!(have >> i & 1)) return false; *to = v[i]; return true; }
+};
 
 bool GcodeScanner::gcode(const char *s) {
-  if (*s == 'N') { while (*s && *s != ' ') s++; while (*s == ' ') s++; }
+  s = skip_number(s);
   const char L = *s;
   if (L != 'G' && L != 'M') return true;
   char *e; const long code = strtol(s + 1, &e, 10);
@@ -262,43 +285,46 @@ bool GcodeScanner::gcode(const char *s) {
       if (*a == 'A') {
         if (cur_ >= 0) m_.objects[cur_].name = pretty_object_name(trim(a + 1));
       }
-      else if (arg(a, 'S', &v)) {
+      else if (Args(a)('S', &v)) {
         int i = v >= 0 && v < OBJ_MAX ? (int)v : -1;
         if (v >= 32) m_.too_many = true;
-        while (i >= (int)m_.objects.size()) { m_.objects.push_back({"零件 " + std::to_string(m_.objects.size() + 1), {}, true}); sup_.emplace_back(); }
+        while (i >= (int)m_.objects.size()) { m_.objects.push_back({"", {}, true}); sup_.emplace_back(); }
         set_obj(i < 0 ? -1 : i);
       }
     }
     else if (code == 82) abs_e_ = true;
     else if (code == 83) abs_e_ = false;
-    else if (code == 73 && arg(a, 'R', &v) && v >= 0 && v < 60000) {
+    else if (code == 73 && Args(a)('R', &v) && v >= 0 && v < 60000) {
       last_rem_ = (uint16_t)v;
     }
     return true;
   }
   switch (code) {
     case 0: case 1: case 2: case 3: {
+      const Args g(a);
       // 換零件的時機：回抽（只有 E 為負）和擦拭完成後，第一個移動或擠出之前
       if (has_pending_ && !in_wipe_) {
         float ev = 0, t;
-        const bool xyz = arg(a, 'X', &t) || arg(a, 'Y', &t) || arg(a, 'Z', &t);
-        const bool he = arg(a, 'E', &ev);
+        const bool xyz = g('X', &t) || g('Y', &t) || g('Z', &t);
+        const bool he = g('E', &ev);
         const float de = he ? (abs_e_ ? ev - e_ : ev) : 0;
         const bool wiping = xyz && he && de < 0;
         if ((xyz && !wiping) || (he && de > 0)) flush_marker();
       }
-      motion(a, code);
+      motion(g, code);
       break;
     }
     case 28: x_ = y_ = z_ = 0; break;
     case 90: abs_xyz_ = abs_e_ = true; break;
     case 91: abs_xyz_ = abs_e_ = false; break;
-    case 92:
-      if (arg(a, 'E', &v)) e_ = v;
-      if (arg(a, 'X', &v)) x_ = v;
-      if (arg(a, 'Y', &v)) y_ = v;
-      if (arg(a, 'Z', &v)) z_ = v;
+    case 92: {
+      const Args g(a);
+      if (g('E', &v)) e_ = v;
+      if (g('X', &v)) x_ = v;
+      if (g('Y', &v)) y_ = v;
+      if (g('Z', &v)) z_ = v;
       break;
+    }
   }
   return true;
 }
@@ -317,16 +343,16 @@ void GcodeScanner::extend(float x, float y) {
   q.any = true;
 }
 
-void GcodeScanner::motion(const char *a, int g) {
+void GcodeScanner::motion(const Args &a, int g) {
   float v, nx = x_, ny = y_, nz = z_, de = 0;
-  const bool hx = arg(a, 'X', &v); if (hx) nx = abs_xyz_ ? v : x_ + v;
-  const bool hy = arg(a, 'Y', &v); if (hy) ny = abs_xyz_ ? v : y_ + v;
-  if (arg(a, 'Z', &v)) nz = abs_xyz_ ? v : z_ + v;
-  if (arg(a, 'E', &v)) { if (abs_e_) { de = v - e_; e_ = v; } else { de = v; e_ += v; } }
+  const bool hx = a('X', &v); if (hx) nx = abs_xyz_ ? v : x_ + v;
+  const bool hy = a('Y', &v); if (hy) ny = abs_xyz_ ? v : y_ + v;
+  if (a('Z', &v)) nz = abs_xyz_ ? v : z_ + v;
+  if (a('E', &v)) { if (abs_e_) { de = v - e_; e_ = v; } else { de = v; e_ += v; } }
   if (de > 0 && (hx || hy || g >= 2)) {
     m_.has_motion = true;
     if (g >= 2) {
-      float i = 0, j = 0; const bool hi = arg(a, 'I', &i), hj = arg(a, 'J', &j);
+      float i = 0, j = 0; const bool hi = a('I', &i), hj = a('J', &j);
       if (hi || hj) {
         const float cx = x_ + i, cy = y_ + j, r = hypotf(i, j);
         float a0 = atan2f(y_ - cy, x_ - cx), a1 = atan2f(ny - cy, nx - cx), sw = a1 - a0;

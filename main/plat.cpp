@@ -1,4 +1,10 @@
 #include "plat.h"
+#include <cerrno>
+#include <fcntl.h>
+#include <netdb.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include "util.h"
 #include "esp_app_desc.h"
 #include "esp_app_format.h"
@@ -52,6 +58,37 @@ Platform::Push EspPlatform::push(const std::string &url, const std::string &json
   err = fmtf("通知伺服器回應 %d", st);
   return st == 429 || st >= 500 ? Push::Retry : Push::Rejected;
 }
+bool EspPlatform::reach(const std::string &url, std::string &err) {
+  err = "沒有連上 WiFi"; if (!net_online()) return false;
+  err = "插座的網址不正確"; const size_t a = url.find("://"); if (a == std::string::npos) return false;
+  std::string h = url.substr(a + 3, url.find_first_of("/?#", a + 3) - a - 3), port = url[4] == 's' ? "443" : "80";
+  if (const size_t u = h.rfind('@'); u != std::string::npos) h.erase(0, u + 1);
+  if (const size_t c = h.rfind(':'); c != std::string::npos && h.find(']', c) == std::string::npos) { port = h.substr(c + 1); h.erase(c); }
+  if (h.size() > 2 && h[0] == '[') h = h.substr(1, h.size() - 2);
+  err = "連不到智慧插座"; addrinfo hint = {}, *r = nullptr; hint.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(h.c_str(), port.c_str(), &hint, &r) || !r) return false;
+  bool ok = false; const int s = socket(r->ai_family, SOCK_STREAM, 0);
+  if (s >= 0) {
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK);
+    if (!connect(s, r->ai_addr, r->ai_addrlen)) ok = true;
+    else if (errno == EINPROGRESS) { fd_set w; FD_ZERO(&w); FD_SET(s, &w); timeval t = {4, 0}; int e = 0; socklen_t n = sizeof e; ok = select(s + 1, nullptr, &w, nullptr, &t) == 1 && !getsockopt(s, SOL_SOCKET, SO_ERROR, &e, &n) && !e; }
+    close(s);
+  }
+  freeaddrinfo(r); return ok;
+}
+Platform::Push EspPlatform::fetch(const std::string &url, std::string &err) {
+  if (!net_online()) { err = "沒有連上 WiFi"; return Push::Retry; }
+  esp_http_client_config_t c = {};
+  c.url = url.c_str(); c.method = url.find("/api/webhook/") != std::string::npos ? HTTP_METHOD_POST : HTTP_METHOD_GET; c.timeout_ms = 8000; c.disable_auto_redirect = true; c.crt_bundle_attach = esp_crt_bundle_attach;
+  esp_http_client_handle_t h = esp_http_client_init(&c);
+  if (!h) { err = "插座的網址不正確"; return Push::Rejected; }
+  const esp_err_t e = esp_http_client_perform(h); const int st = esp_http_client_get_status_code(h);
+  esp_http_client_cleanup(h);
+  if (e != ESP_OK) { err = "連不到智慧插座"; ESP_LOGW("off", "%s", esp_err_to_name(e)); return Push::Retry; }
+  if (st >= 200 && st < 300) return Push::Ok;
+  err = fmtf("智慧插座回應 %d", st);
+  return st >= 500 ? Push::Retry : Push::Rejected;
+}
 bool EspPlatform::ota_begin(std::string &err) {
   if (s_ota_busy.exchange(true)) { err = "已經在更新了"; return false; }
   s_part = esp_ota_get_next_update_partition(nullptr); s_first = true;
@@ -64,7 +101,7 @@ bool EspPlatform::ota_write(const char *d, size_t n, std::string &err) {
     const size_t off = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
     if (n < off + sizeof(esp_app_desc_t)) { err = "更新檔太小"; return false; }
     esp_app_desc_t ad; memcpy(&ad, d + off, sizeof ad); ad.project_name[sizeof ad.project_name - 1] = 0;
-    if ((uint8_t)d[0] != ESP_IMAGE_HEADER_MAGIC || ad.magic_word != ESP_APP_DESC_MAGIC_WORD || strcmp(ad.project_name, "printferry")) { err = "這不是PrintFerry 的更新檔"; return false; }
+    if ((uint8_t)d[0] != ESP_IMAGE_HEADER_MAGIC || ad.magic_word != ESP_APP_DESC_MAGIC_WORD || strcmp(ad.project_name, "printferry")) { err = "這不是 PrintFerry 的更新檔"; return false; }
     s_first = false;
   }
   if (esp_ota_write(s_ota, d, n) != ESP_OK) { err = "寫入更新失敗"; return false; }

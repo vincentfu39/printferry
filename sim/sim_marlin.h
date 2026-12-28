@@ -34,14 +34,17 @@ public:
   std::string folder;                              // 例如 "SUB/"：假裝目前的檔案在資料夾裡
   std::atomic<bool> old_fw{false};                             // 沒有 M7995–M7999 的舊韌體
   std::atomic<bool> std_park{false}, ep{true}, quiet_pause{false};     // 一般 Marlin：暫停會不會停車等人、有沒有緊急解析器、暫停時 M27 說沒在列印
-  std::atomic<int> garble{0}, lose_ok{0}, cut_size{0};    // 接下來幾行收到時壞掉、回答沒送到、存檔少寫
+  std::atomic<int> noise{0}, garble{0}, lose_ok{0}, cut_size{0};    // 接下來幾行收到時壞掉、回答沒送到、存檔少寫
+  std::atomic<bool> no_area{false}, m27c{true}; double origin = 0;      // M115 不說床面大小、認不認得 M27 C、座標原點
+  std::atomic<bool> bad_temp{false}, no_kill{false}, no_off{false}, panel_race{false}, serial_job{false};      // 溫度回報的數字壞掉、沒有真的停機、韌體沒有 M7992、另一台主機正在經序列埠列印、停機指令輪到之前剛好有人從螢幕開始列印
+  std::atomic<bool> no_tune{false};                // 沒有編進共振補償與線性擠出
   bool saving() { std::lock_guard<std::mutex> l(m_); return saving_; }
   std::atomic<int> refuse_m21h{0};                 // 接下來幾次還卡會失敗
   double bed_at = 0.30, gap = 1.20;                // 床面的實際 Z；感測器觸發時噴頭離床面多高（正確偏移 = -gap）
   std::atomic<bool> g29_fail{false}, probe_fail{false};
-  bool panel_start(const std::string &name) { std::lock_guard<std::mutex> l(m_); if (job_active() || owner_ == 2) return false; cal_end(); return load(name) && (start(), true); }      // 螢幕開始列印會送 M23，校正因此先結束
+  bool panel_start(const std::string &name) { std::lock_guard<std::mutex> l(m_); if (killed || job_active() || owner_ == 2) return false; cal_end(); return load(name) && (start(), true); }      // 螢幕開始列印會送 M23，校正因此先結束
   void panel_move(double dz) { std::lock_guard<std::mutex> l(m_); cal_end(); set_["Z"] += dz; }          // 螢幕上的「移動軸」不經過 G-code，韌體在移動前就結束校正
-  void panel_cmd(const std::string &s) { std::lock_guard<std::mutex> l(m_); check_command(s); wrap_ = 0; exec(s); }
+  void panel_cmd(const std::string &s) { std::lock_guard<std::mutex> l(m_); if (killed) return; check_command(s); wrap_ = 0; exec(s); }
   void panel_release() { std::lock_guard<std::mutex> l(m_); if (job_active()) return; mounted_ = open_ = false; owner_ = 0; }
   void panel_mount() { std::lock_guard<std::mutex> l(m_); mounted_ = true; owner_ = 1; }
   bool usb_owned() { std::lock_guard<std::mutex> l(m_); return owner_ == 2; }
@@ -64,10 +67,12 @@ public:
   std::atomic<bool> reheat_seen{false}; std::atomic<unsigned> heat_timeout{45000};
   long ext(int i) { std::lock_guard<std::mutex> l(m_); return extruded[i]; }
   bool printing() { std::lock_guard<std::mutex> l(m_); return sdprinting; }
+  double target() { std::lock_guard<std::mutex> l(m_); return ns_; }
   uint32_t pos() { std::lock_guard<std::mutex> l(m_); return pos_; }
 private:
   void say(const std::string &s) { if (out && !mute) out(s + "\n"); }
   void exec(const std::string &c);
+  void tune(const std::string &c);                 // M593、M900、M201、M204 的設定，序列埠和檔案裡的都走這裡
   void ok() { if (wrap_) { say(xlb::fmtf("XLB done r=%u", (unsigned)wrap_)); wrap_ = 0; } say("ok"); }
   void next_prompt() { prompt_ = prompt_ % 0x3FFF + 1; }       // 跳過 0
   void seed(uint32_t e) { if (!job_) job_ = (e * 2654435761u ^ boot_ * 40503u) | 1; if (!prompt_) prompt_ = job_ & 0x3FFF; }
@@ -98,13 +103,13 @@ private:
   void ask_insert() { parked_ = 11; next_prompt(); park_t_ = t_; say("echo:Insert filament and send M108"); say("//action:prompt_end"); say("//action:prompt_begin Nozzle Parked"); say("//action:prompt_button Continue"); say("//action:prompt_show"); }
   void answer(int s) { if (parked_ == 2) resume_ = true; else if (parked_ == 11) { parked_ = 14; park_t_ = t_; } else if (parked_ == 12) { parked_ = 13; park_t_ = t_; } else if (parked_ == 15 && s >= 0) { if (s && ran_out_) { runout_en_ = false; ran_out_ = false; disabled_by_answer++; } parked_ = s ? 16 : 14; park_t_ = t_; } }
   bool job_change_ = false, ran_out_ = false, runout_en_ = true, plr_data_ = false, heat_asked_ = false; int pid_c_ = 0, pid_n_ = 0;
-  std::map<std::string, double> set_{{"z", 0}, {"k", 0.05}, {"fx", 40}, {"dx", .15}, {"fy", 40}, {"dy", .15}, {"plr", 0}, {"lev", 1}, {"Z", 0}, {"L", 0}, {"timeout", 120}, {"X", 0}, {"Y", 0}}, eeprom_ = set_;
+  std::map<std::string, double> set_{{"z", 0}, {"k", 0.05}, {"fx", 40}, {"dx", .15}, {"fy", 40}, {"dy", .15}, {"plr", 0}, {"lev", 1}, {"Z", 0}, {"L", 0}, {"timeout", 120}, {"X", 0}, {"Y", 0}, {"ax", 1000}, {"ay", 1000}, {"ap", 1000}, {"at", 1000}}, eeprom_ = set_;
   int parked_ = 0; unsigned park_t_ = 0; bool own_ok_ = false, resume_ = false;   // 1 移動中 2 等確認 3 回溫中
   std::string temps();
   std::mutex m_;
   std::string dir_, buf_, file_, sfn_, data_, curline_;
   double acc_ = 0;
-  bool saving_ = false, std_paused_ = false; uint32_t last_n_ = 0; std::string save_name_, save_data_;
+  bool saving_ = false, std_paused_ = false; uint32_t last_n_ = 0; int noise_n_ = 0; std::string save_name_, save_data_;
   bool serial_line(std::string &l);              // 一般 Marlin 的行號、檢查碼與寫檔；回傳 false：這行已經處理完
   std::vector<std::string> q_;
   bool mounted_ = true, done_ = false;
@@ -123,6 +128,7 @@ struct SimSd : xlb::SdPort {
   bool mount(std::string &err) override { if (fail_mounts > 0) { fail_mounts--; err = "模擬失敗"; return false; } if (!mar.usb_owned()) { err = "卡片使用中"; return false; } mounted = true; return true; }
   bool unmount() override { if (!mounted) return true; if (!mar.released()) overlap = true; if (fail_unmounts > 0) { fail_unmounts--; return false; } mounted = false; return true; }
   std::string path() override { return dir; }
-  bool short_name(const std::string &n, std::string &o) override { o = mar.sfn_of(n); return true; }
+  std::function<bool(int)> name_hook; int names = 0;      // 第幾次查短檔名時要失敗
+  bool short_name(const std::string &n, std::string &o) override { if (name_hook && !name_hook(++names)) return false; o = mar.sfn_of(n); return true; }
   uint64_t free_bytes() override { return space; }
 };

@@ -1,5 +1,6 @@
 // 端對端：真正的 App/Api + 模擬 Marlin
 #include "../core/api.h"
+#include "cJSON.h"
 #include "../sim/sim_marlin.h"
 #include "../sim/sim_platform.h"
 #include <cmath>
@@ -15,7 +16,7 @@
 #include <thread>
 #include <unistd.h>
 using namespace xlb;
-static int fails = 0, checks = 0;
+static std::atomic<int> checks{0}, fails{0};
 #define CHECK(c) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d  %s\n", __FILE__, __LINE__, #c); } } while (0)
 
 struct Rig {
@@ -23,14 +24,22 @@ struct Rig {
   std::atomic<bool> run{true}; std::thread a, b, c;
   std::atomic<App *> live{nullptr}; std::mutex tick_m;      // 拿到 tick_m 才確定上一輪 tick 已經做完
   void pause_tick() { live = nullptr; std::lock_guard<std::mutex> l(tick_m); }
-  std::atomic<bool> hold{false}, held{false};
+  std::atomic<bool> hold{false}, held{false}, no_tx{false}; std::atomic<unsigned> loops{0};
+  bool calm() { const unsigned n = loops; usleep(500000); const unsigned d = loops - n; if (d > 400) printf("  半秒空轉 %u 次\n", d); return d <= 400; }      // 沒事做時不能一直空轉
+  // 這塊板子送到一半就沒電：送出含有 cut_at 的那一次時，只送前 cut 個位元組，之後什麼都送不出去
+  std::mutex cut_m; std::string cut_at; size_t cut = 0, cut_len = 0; std::atomic<bool> dead{false};
+  std::function<void(const std::string &)> before; void hook(std::function<void(const std::string &)> f) { std::lock_guard<std::mutex> l(cut_m); before = std::move(f); }      // 送出前插一手
+  std::atomic<bool> glue{false}, slow{false}, drop{false};      // drop：下一個 ok 收不到。glue：下一個 ok 和「Not SD printing」一起到
+  bool send(const char *d, size_t n) { std::lock_guard<std::mutex> l(cut_m); if (before) before(std::string(d, n)); if (no_tx) return false; if (dead) return true; if (!cut_at.empty() && std::string(d, n).find(cut_at) != std::string::npos) { cut_len = n; dead = true; n = std::min(n, cut); cut_at.clear(); } mar.input(d, n); return true; }
+  // 插座真的關掉：印表機斷電，之後再打開
+  void power_cycle() { pr.disconnected(); mar.reset_board(); pr.connected(); }
   Rig(const char *tag, double rate) : root(std::string(getenv("OUT") ? getenv("OUT") : "/tmp/xlb") + "/app-" + std::to_string(getpid()) + "-" + tag), sd(root + "/sd"), fs(root + "/fs"), plat(fs), mar(sd, rate), port(mar, sd),
-    pr([this](const char *d, size_t n) { mar.input(d, n); return true; }, [this] { return plat.ms(); }) {
+    pr([this](const char *d, size_t n) { return send(d, n); }, [this] { return plat.ms(); }) {
     system(("mkdir -p '" + sd + "' '" + fs + "/meta'").c_str());      // 每次執行都是全新的資料夾，只刪自己建立的
-    mar.out = [this](const std::string &s) { pr.rx(s.data(), s.size()); };
+    mar.out = [this](const std::string &o) { if (o == "ok\n" && drop.exchange(false)) return; const std::string s = o == "ok\n" && glue.exchange(false) ? "ok\nNot SD printing\n" : o; pr.rx(s.data(), s.size()); };
     app.reset(new App(plat, port, pr)); api.reset(new Api(*app)); app->begin(); live = app.get(); pr.connected();
-    a = std::thread([this] { while (run) { mar.step(10); usleep(2000); } });      // 模擬時間約快 5 倍
-    b = std::thread([this] { while (run) { if (hold) { held = true; usleep(1000); continue; } held = false; pr.step(); pr.wait_activity(20); } });
+    a = std::thread([this] { while (run) { mar.step(10); usleep(slow ? 50000 : 2000); } });      // 模擬時間約快 5 倍
+    b = std::thread([this] { while (run) { if (hold) { held = true; usleep(1000); continue; } held = false; loops++; pr.step(); pr.wait_activity(20); } });
     c = std::thread([this] { while (run) { { std::lock_guard<std::mutex> l(tick_m); if (auto *p = live.load()) p->tick(); } usleep(50000); } });
   }
   ~Rig() { run = false; a.join(); b.join(); c.join(); system(("rm -rf '" + root + "'").c_str()); }
@@ -38,14 +47,21 @@ struct Rig {
   void reboot_esp(std::function<void()> meanwhile = {}) {
     hold = true; while (!held) usleep(1000); pause_tick(); usleep(150000); pr.disconnected(); api.reset(); app.reset();
     if (meanwhile) meanwhile();
+    dead = false;
     app.reset(new App(plat, port, pr)); api.reset(new Api(*app)); app->begin(); pr.connected(); live = app.get(); hold = false;
   }
 };
+// 按下畫面上的「刪除」：帶上目前顯示的檔名
+static OpResult clean(App &a) {
+  const std::string s = a.state_json(); const size_t p = s.find("\"left\":\""); const std::string f = p == std::string::npos ? "none" : s.substr(p + 8, s.find('"', p + 8) - p - 8);
+  cJSON *j = cJSON_CreateObject(); cJSON_AddStringToObject(j, "file", f.c_str()); const OpResult x = a.control("clean_left", j); cJSON_Delete(j); return x;
+}
 struct FakeReq : Req {
   std::map<std::string, std::string> h; std::string body; size_t p = 0; size_t cut = SIZE_MAX;
   std::string header(const char *n) override { auto i = h.find(n); return i == h.end() ? "" : i->second; }
   int read(char *b, size_t n) override { if (p >= cut) return -1; n = std::min({n, body.size() - p, cut - p}); memcpy(b, body.data() + p, n); p += n; return n; }
 };
+static bool has(const std::string &s, const char *x) { return s.find(x) != std::string::npos; }
 static std::string cookie;
 static Reply call(Api &a, const std::string &m, const std::string &u, const std::string &body = "", std::map<std::string, std::string> extra = {}, size_t cut = SIZE_MAX) {
   FakeReq r; r.method = m; const size_t q = u.find('?'); r.path = u.substr(0, q); r.query = q == std::string::npos ? "" : u.substr(q + 1); r.body = body; r.length = body.size(); r.ip = "1.2.3.4"; r.cut = cut;
@@ -57,12 +73,12 @@ static Reply call(Api &a, const std::string &m, const std::string &u, const std:
       const std::string to = std::string("\"") + (*k == 'j' ? "job" : k) + "\":", from = std::string("\"") + k + "\":"; const size_t p = s.find(from);
       if (p != std::string::npos && r.body.find(to) == std::string::npos) r.body.insert(r.body.size() - 1, "," + to + std::to_string(strtoul(s.c_str() + p + from.size(), nullptr, 10)));
     }
+    if (has(body, "wiz_pick") || has(body, "wiz_cancel")) { const size_t p = s.find("\"wiz\":{\"id\":"); if (p != std::string::npos && !has(body, "\"id\":")) r.body.insert(r.body.size() - 1, ",\"id\":" + std::to_string(strtoul(s.c_str() + p + 12, nullptr, 10))); }
     r.length = r.body.size();
   }
   return a.handle(r);
 }
 template <class F> static bool wait(F f, int ms = 8000) { for (int i = 0; i < ms / 10; i++) { if (f()) return true; usleep(10000); } return false; }
-static bool has(const std::string &s, const char *x) { return s.find(x) != std::string::npos; }
 static bool exists(const std::string &p) { struct stat s; return !stat(p.c_str(), &s); }
 
 int main(int argc, char **argv) {
@@ -473,7 +489,8 @@ int main(int argc, char **argv) {
     { auto ans = [&](const char *step, const char *more) { return good(fmtf("\"fil_answer\",\"step\":\"%s\",\"more\":%s,\"prompt\":%d", step, more, r.pr.state().prompt)); }; CHECK(!good(fmtf("\"fil_answer\",\"step\":\"insert\",\"sess\":1,\"prompt\":%d", r.pr.state().prompt))); r.mar.filament_in(); CHECK(ans("insert", "false")); CHECK(wait([&] { return r.pr.state().fil == Fil::Ask; })); CHECK(ans("ask", "false")); CHECK(wait([&] { return r.pr.state().job == Job::Printing && r.pr.state().fil == Fil::None; })); }
     usleep(200000); r.mar.runout(); CHECK(wait([&] { return count() == 2; })); CHECK(call(*r.api, "POST", "/api/stop").status == 200); CHECK(idle());
     // 緊急停止：只通知一次停機
-    forget(); r.mar.rate_ = 20; CHECK(wait([&] { return good(f + sz); })); CHECK(wait([&] { return r.app->job().active; })); CHECK(call(*r.api, "POST", "/api/estop").status == 200); CHECK(wait([&] { return pushed("印表機已停機"); })); CHECK(!pushed("沒有印完"));
+    forget(); r.mar.rate_ = 20; CHECK(wait([&] { return good(f + sz); })); CHECK(wait([&] { return r.app->job().active; })); CHECK(call(*r.api, "POST", "/api/estop").status == 200); CHECK(wait([&] { return pushed("印表機已停機"); })); CHECK(!pushed("沒有印完")); CHECK(r.calm());      // 停機後也不能空轉
+    r.power_cycle(); CHECK(wait([&] { return r.pr.state().ready && !r.pr.state().halted; })); r.no_tx = true; op("\"home\""); CHECK(r.calm()); r.no_tx = false; CHECK(wait([&] { return r.pr.state().ready && r.pr.state().job == Job::Idle; }));
   }
   // 6：一般的 Marlin（標準模式）。檔案經序列埠寫進印表機的卡片
   if (all || !strcmp(argv[2], "6")) {
@@ -491,15 +508,15 @@ int main(int argc, char **argv) {
     CHECK(has(call(*r.api, "GET", "/api/files?refresh=1").body, "My cube.gcode"));
     // 線路雜訊、回答不見：重送後內容仍正確，不會多一行也不會少一行
     std::string big; for (int i = 0; i < 400; i++) big += fmtf("G1 X%d Y%d E%d\n", i % 100, i % 90, i + 1); std::string bigw; for (char c : big) { if (c == '\n') bigw += '\r'; bigw += c; }
-    { std::atomic<bool> stop{false}; std::thread t([&] { for (int i = 0; !stop; i++) { usleep(20000); r.mar.garble = 1; if (i == 2) r.mar.lose_ok = 1; } }); x = up("noise.gcode", big); stop = true; t.join(); r.mar.garble = r.mar.lose_ok = 0; CHECK(x.status == 200); if (x.status != 200) puts(x.body.c_str()); CHECK(file(sfn_in(x.body)) == bigw); }
+    { std::thread t([&] { wait([&] { return r.mar.saving(); }); usleep(50000); r.mar.lose_ok = 1; }); r.mar.noise = 11; x = up("noise.gcode", big); r.mar.noise = 0; t.join(); r.mar.garble = r.mar.lose_ok = 0; CHECK(x.status == 200); if (x.status != 200) puts(x.body.c_str()); CHECK(file(sfn_in(x.body)) == bigw); }
     // 印表機少存了幾個位元組、檔案裡有危險指令、卡片不見、中途斷線：都不能留下檔案
     r.mar.cut_size = 1; x = up("cut.gcode", big); CHECK(x.status == 409 && has(x.body, "大小不對") && !exists(part) && idle());
     for (const char *bad : {"M112", "M108", "M29", "M524 J3", "M110 N5"}) { x = up("bad.gcode", s + bad + "\nG1 X1 Y1 E3\n"); CHECK(x.status != 200 && has(x.body, "不能使用") && !r.mar.saving() && !exists(part)); }
     CHECK(up("long.gcode", s + "G1 X" + std::string(90, '1') + "\n").status != 200); CHECK(up("nomotion.gcode", "G28\n").status == 409); CHECK(!r.mar.saving() && !exists(part));
     { FakeReq q; q.method = "POST"; q.path = "/api/upload"; q.query = "name=half.gcode"; q.body = big; q.length = big.size(); q.cut = 3000; q.h["Cookie"] = cookie; q.h["X-XLB"] = "1"; CHECK(r.api->handle(q).status == 400); CHECK(!r.mar.saving() && !exists(part)); }
     { int n = 0; if (DIR *d = opendir(r.sd.c_str())) { while (dirent *e = readdir(d)) n += e->d_name[0] != '.'; closedir(d); } CHECK(n == 2); }
-    // 寫到一半 ESP32 重開：印表機還在寫檔狀態，也要能恢復，並刪掉不完整的檔案
-    { std::string w; CHECK(r.app->upload_begin("crash.gcode", 1000).ok); CHECK(r.app->upload_write(big.data(), 2000)); CHECK(r.mar.saving() && exists(part)); r.reboot_esp(); CHECK(idle()); CHECK(!r.mar.saving()); CHECK(wait([&] { return !exists(part); })); int n = 0; if (DIR *d = opendir(r.sd.c_str())) { while (dirent *e = readdir(d)) n += e->d_name[0] != '.'; closedir(d); } CHECK(n == 2); }
+    // 寫到一半 ESP32 重開：印表機還在寫檔狀態，也要能恢復；不完整的檔案等使用者按了才刪
+    { std::string w; CHECK(r.app->upload_begin("crash.gcode", 1000).ok); CHECK(r.app->upload_write(big.data(), 2000)); CHECK(r.mar.saving() && exists(part)); r.reboot_esp(); CHECK(idle()); CHECK(!r.mar.saving()); usleep(2000000); CHECK(exists(part)); CHECK(clean(*r.app).ok); CHECK(!exists(part)); int n = 0; if (DIR *d = opendir(r.sd.c_str())) { while (dirent *e = readdir(d)) n += e->d_name[0] != '.'; closedir(d); } CHECK(n == 2); }
     // 列印、停止零件、暫停、繼續、停止
     auto login = [&] { const Reply l = call(*r.api, "POST", "/api/login", "{\"password\":\"password1\"}"); cookie = l.cookie.substr(0, l.cookie.find(';')); }; login();
     if (g.size() > 1500000) g.resize(g.rfind('\n', 1500000) + 1);       // 逐行確認很慢，前面幾層就夠
@@ -510,7 +527,7 @@ int main(int argc, char **argv) {
       r.mar.std_park = park; r.mar.quiet_pause = quiet; CHECK(op("\"pause\"").status == 200); CHECK(!r.mar.printing() && r.pr.state().job == Job::Paused); usleep(1500000); CHECK(r.pr.state().job == Job::Paused);
       CHECK(op("\"resume\"").status == 200); CHECK(wait([&] { return r.mar.printing() && r.pr.state().job == Job::Printing; })); CHECK(r.app->job().sfn == pf);
     }
-    r.mar.std_park = true; CHECK(op("\"pause\"").status == 200); usleep(600000); CHECK(call(*r.api, "POST", "/api/stop").status == 200); CHECK(idle()); CHECK(!r.mar.printing()); CHECK(has(call(*r.api, "GET", "/api/history").body, "手動停止"));
+    r.mar.std_park = true; CHECK(op("\"pause\"").status == 200); usleep(600000); CHECK(call(*r.api, "POST", "/api/stop").status == 200); CHECK(idle()); CHECK(!r.mar.printing()); CHECK(wait([&] { return has(call(*r.api, "GET", "/api/history").body, "手動停止"); }));
     // ESP32 列印中重開：照樣印，接回來認得同一個檔案，舊編號的指令不會執行
     CHECK(call(*r.api, "GET", "/api/files?refresh=1").status == 200); CHECK(op("\"start\",\"file\":\"" + pf + "\"").status == 200); CHECK(wait([&] { return r.app->job().meta && r.pr.state().job == Job::Printing; })); const uint32_t old = r.pr.state().job_id; const int ns = r.mar.starts;
     r.reboot_esp(); login(); CHECK(wait([&] { return r.app->job().active && r.app->job().meta; })); CHECK(r.mar.printing() && r.mar.starts == ns && r.app->job().sfn == pf && r.pr.state().job_id != old);
@@ -523,6 +540,369 @@ int main(int argc, char **argv) {
     CHECK(wait([&] { return r.pr.state().nozzle < 60; }, 60000)); CHECK(op("\"pid\",\"temp\":210").status == 200); CHECK(wait([&] { return r.pr.state().pid.cycle >= 1; })); CHECK(op("\"pid_cancel\"").status == 200); CHECK(wait([&] { return r.pr.state().pid.st == PidRun::Failed; })); CHECK(idle());
     CHECK(op("\"delete\",\"file\":\"" + pf + "\"").status == 200 && !exists(r.sd + "/" + pf));
   }
-  printf("%d checks, %d failed\n", checks, fails);
+  // 7、8：校正精靈（強化、標準模式）；9、10：線材管理、自動關插座、語言（強化、標準模式）
+  for (int part = 7; part <= 10; part++) {
+    if (!all && atoi(argv[2]) != part) continue;
+    const bool std_fw = part % 2 == 0; Rig r(fmtf("p%d", part).c_str(), 1); if (std_fw) { r.mar.old_fw = true; r.pr.disconnected(); r.pr.connected(); } cookie.clear();
+    auto login = [&] { cookie.clear(); const Reply x = call(*r.api, "POST", "/api/login", "{\"password\":\"password1\"}"); cookie = x.cookie.substr(0, x.cookie.find(';')); };
+    CHECK(call(*r.api, "POST", "/api/setup", "{\"ssid\":\"h\",\"wifi_pass\":\"12345678\",\"password\":\"password1\",\"lang\":\"zh\"}").status == 200); login();
+    auto op = [&](const std::string &b) { return call(*r.api, "POST", "/api/cmd", "{\"op\":" + b + "}"); }; auto good = [&](const std::string &b) { const Reply x = op(b); if (x.status != 200) printf("  %s → %s\n", b.c_str(), x.body.c_str()); return x.status == 200; };
+    auto st = [&] { return call(*r.api, "GET", "/api/state").body; }; auto set = [&](const char *j) { return call(*r.api, "POST", "/api/settings", j); };
+    auto idle = [&] { return wait([&] { const PState s = r.pr.state(); return s.ready && s.job == Job::Idle && !r.mar.printing(); }, 30000); };
+    auto choose = [&] { return wait([&] { return has(st(), "\"state\":\"choose\""); }, 45000); };
+    auto same = [&](double fx, double fy, double a) { return std::abs(r.mar.get("fx") - fx) < .05 && std::abs(r.mar.get("fy") - fy) < .05 && r.mar.get("ax") == a && r.mar.get("ap") == a && r.mar.get("at") == a; };
+    const std::string wj = r.fs + "/wizard.json";
+    CHECK(idle()); CHECK(wait([&] { return r.pr.state().area_x > 0; }));
+    if (part < 9) {
+    // 不合理的要求不會開始
+    for (const char *b : {"\"wiz_start\"", "\"wiz_start\",\"kind\":\"x\"", "\"wiz_start\",\"kind\":\"shaper\",\"nozzle\":150", "\"wiz_start\",\"kind\":\"shaper\",\"nozzle\":400", "\"wiz_start\",\"kind\":\"shaper\",\"bed\":200", "\"wiz_start\",\"kind\":\"shaper\",\"lo\":40,\"hi\":41", "\"wiz_start\",\"kind\":\"advance\",\"lo\":-1", "\"wiz_pick\",\"k\":3"}) CHECK(op(b).status != 200);
+    r.mar.no_tune = true; CHECK(has(op("\"wiz_start\",\"kind\":\"shaper\"").body, "INPUT_SHAPING") && has(op("\"wiz_start\",\"kind\":\"advance\"").body, "LIN_ADVANCE")); r.mar.no_tune = false; CHECK(!exists(wj) && !r.mar.printing());
+    CHECK(set("{\"bed_x\":90,\"bed_y\":90}").status == 200); r.mar.old_fw = r.mar.old_fw.load();
+    CHECK(set("{\"bed_x\":0,\"bed_y\":0}").status == 200);
+    // 印共振塔：印的時候參數會變，印完要還原，再選結果
+    CHECK(good("\"spool\",\"grams\":500")); CHECK(good("\"wiz_start\",\"kind\":\"shaper\"")); CHECK(exists(wj) && has(st(), "\"kind\":\"shaper\",\"state\":\"print\""));
+    CHECK(wait([&] { return r.mar.get("fx") != 40 && r.mar.get("ap") == 2000; }, 20000)); CHECK(op("\"wiz_cancel\"").status != 200 && op("\"wiz_pick\",\"x\":3").status != 200 && op("\"tune\",\"fx\":50").status != 200);
+    r.mar.rate_ = 12; CHECK(choose()); CHECK(idle()); CHECK(same(40, 40, 1000)); CHECK(has(st(), "\"unsure\":false") && has(st(), "\"old\":[40,40]"));
+    CHECK(op("\"wiz_pick\"").status != 200 && op("\"wiz_pick\",\"x\":12").status != 200 && op("\"wiz_pick\",\"x\":1.5").status != 200 && op("\"wiz_pick\",\"k\":2").status != 200);
+    { const std::string x = st(); const size_t p = x.find("\"spool\":"); const double g = atof(x.c_str() + p + 8); CHECK(g < 495 && g > 485); }
+    // 重開也還記得要選；只選 Y 時不動 X；選完存進印表機
+    r.reboot_esp(); login(); CHECK(idle()); CHECK(has(st(), "\"state\":\"choose\"")); CHECK(good("\"wiz_pick\",\"y\":11")); CHECK(same(40, 80, 1000)); CHECK(!has(st(), "\"wiz\"") && !exists(wj));
+    // 手動停止：還原，不要求選
+    if (std_fw) { r.mar.rate_ = 1; CHECK(good("\"wiz_start\",\"kind\":\"shaper\"")); CHECK(has(st(), "\"job\":\"printing\"")); CHECK(call(*r.api, "POST", "/api/stop").status == 200); CHECK(idle()); CHECK(wait([&] { return same(40, 80, 1000) && !has(st(), "\"wiz\""); })); }
+    r.mar.rate_ = 1; CHECK(good("\"wiz_start\",\"kind\":\"shaper\",\"lo\":30,\"hi\":45")); CHECK(wait([&] { return r.mar.get("fx") != 40; }, 20000)); CHECK(call(*r.api, "POST", "/api/stop").status == 200); CHECK(idle()); CHECK(wait([&] { return same(40, 80, 1000) && !has(st(), "\"wiz\""); })); CHECK(!exists(wj));
+    // 印到一半 ESP32 重開：照樣印完、還原、可以選
+    CHECK(good("\"wiz_start\",\"kind\":\"shaper\"")); CHECK(wait([&] { return r.mar.get("fx") != 40; }, 20000)); { const int n = r.mar.starts; r.reboot_esp(); login(); CHECK(wait([&] { return r.app->job().active; })); CHECK(r.mar.printing() && r.mar.starts == n); }
+    r.mar.rate_ = 12; CHECK(choose()); CHECK(same(40, 80, 1000)); CHECK(good("\"wiz_cancel\"")); CHECK(!has(st(), "\"wiz\"") && !exists(wj) && same(40, 80, 1000));
+    // 停在半路、ESP32 又不在：參數還沒還原之前，別的檔案不能開始印
+    r.mar.rate_ = 1; CHECK(good("\"wiz_start\",\"kind\":\"shaper\"")); CHECK(wait([&] { return r.mar.get("fx") != 40; }, 20000));
+    r.reboot_esp([&] { r.mar.input("M524\n", 5); usleep(300000); }); login(); CHECK(idle()); CHECK(r.mar.get("fx") != 40);
+    { std::string s = "G28\n"; for (int i = 0; i < 3000; i++) s += fmtf("G1 X%d Y%d E%d\n", 20 + i % 100, 20 + i % 90, i + 1); CHECK(wait([&] { return call(*r.api, "POST", "/api/upload?name=after.gcode&print=1", s).status == 200; }, 20000)); }
+    CHECK(same(40, 80, 1000)); CHECK(wait([&] { return r.mar.printing(); })); r.mar.rate_ = 12; CHECK(idle()); CHECK(wait([&] { return !r.app->job().active; })); if (has(st(), "\"wiz\"")) CHECK(good("\"wiz_cancel\""));
+    // 線性擠出：有兩組時改使用中的那一組
+    for (int slot = 0; slot < 2; slot++) {
+      r.mar.input(slot ? "M900 S1\n" : "M900 S0\n", 8); usleep(200000); const double k0 = r.mar.get("k"), l0 = r.mar.get("L");
+      CHECK(good(std::string("\"wiz_start\",\"kind\":\"advance\"") + (slot ? ",\"bowden\":true" : ""))); CHECK(choose()); CHECK(idle()); CHECK(std::abs(r.mar.get("k") - k0) < .001 && std::abs(r.mar.get("L") - l0) < .001);
+      CHECK(good("\"wiz_pick\",\"k\":4")); CHECK(std::abs(r.mar.get(slot ? "L" : "k") - (slot ? .4 : .04)) < .002 && std::abs(r.mar.get(slot ? "k" : "L") - (slot ? .04 : l0)) < .002);
+    }
+    continue;
+    }
+    // 線材不夠：只提醒，不擋列印
+    auto pushed = [&](const char *x) { r.app->notify_tick(); std::lock_guard<std::mutex> l(r.plat.pm); for (auto &p : r.plat.pushed) if (has(p, x)) return true; return false; };
+    CHECK(set("{\"ntfy_on\":true,\"ntfy_server\":\"https://ntfy.sh\",\"ntfy_topic\":\"abc-test-123\"}").status == 200); CHECK(op("\"spool\",\"grams\":-5").status != 200 && op("\"spool\"").status != 200); CHECK(good("\"spool\",\"grams\":1")); r.mar.rate_ = 1;
+    CHECK(good("\"wiz_start\",\"kind\":\"shaper\"")); CHECK(wait([&] { return has(st(), "\"short\":true"); })); CHECK(wait([&] { return pushed("線材可能不夠"); })); CHECK(call(*r.api, "POST", "/api/stop").status == 200); CHECK(idle()); CHECK(wait([&] { return !has(st(), "\"wiz\""); }));
+    CHECK(good("\"spool\",\"grams\":-1") && !has(st(), "\"spool\""));
+    // 自動關插座
+    if (!std_fw) {
+    CHECK(set("{\"off_on\":true,\"off_url\":\"ftp://x\"}").status == 400); CHECK(set("{\"off_on\":true,\"off_url\":\"http://10.0.0.9/relay/0?turn=off\"}").status == 200); r.app->off_wait_ms = 2500;
+    r.plat.on_fetch = [&] { if (!r.plat.fetch_result) { CHECK(r.mar.killed && !r.mar.printing() && r.mar.target() == 0); r.power_cycle(); } };      // 送出的那一刻一定沒在印、沒在加熱，而且從螢幕也不能開始
+    auto fetched = [&] { r.app->notify_tick(); std::lock_guard<std::mutex> l(r.plat.pm); return r.plat.fetched.size(); };
+    std::string s = "G28\nM104 S0\nM140 S0\n"; for (int i = 0; i < 300; i++) s += fmtf("G1 X%d Y%d E%d\n", 20 + i % 100, 20 + i % 90, i + 1); r.mar.rate_ = 3;
+    auto print = [&] { const Reply x = call(*r.api, "POST", "/api/upload?name=off.gcode&print=1", s); if (x.status != 200) puts(x.body.c_str()); return x.status == 200 && wait([&] { return has(st(), "\"off_in\":"); }, 20000); };
+    CHECK(print() && fetched() == 0); CHECK(wait([&] { return fetched() == 1; }, 60000)); usleep(300000); CHECK(fetched() == 1 && !has(st(), "off_in")); CHECK(idle()); CHECK(wait([&] { fetched(); return !has(st(), "off_wait"); }));
+    CHECK(print()); CHECK(good("\"off_cancel\"")); for (int i = 0; i < 35; i++) { fetched(); usleep(100000); } CHECK(fetched() == 1);
+    CHECK(print()); fetched(); CHECK(good("\"temp\",\"nozzle\":100")); for (int i = 0; i < 35; i++) { fetched(); usleep(100000); } CHECK(fetched() == 1); CHECK(good("\"temp\",\"nozzle\":0")); CHECK(wait([&] { return fetched() == 2; }, 60000)); CHECK(idle()); CHECK(wait([&] { fetched(); return !has(st(), "off_wait"); }));
+    CHECK(print()); r.mar.rate_ = .2; CHECK(call(*r.api, "POST", "/api/upload?name=off2.gcode&print=1", s).status == 200); CHECK(!has(st(), "off_in")); for (int i = 0; i < 30; i++) { fetched(); usleep(100000); } CHECK(fetched() == 2); CHECK(call(*r.api, "POST", "/api/stop").status == 200); CHECK(idle()); for (int i = 0; i < 35; i++) { fetched(); usleep(100000); } CHECK(fetched() == 2);
+    r.mar.rate_ = 3; CHECK(print()); r.plat.fetch_result = 2; CHECK(wait([&] { fetched(); return !has(st(), "off_in"); }, 60000)); r.plat.fetch_result = 0; CHECK(wait([&] { return pushed("插座沒有關掉"); })); CHECK(fetched() == 2); CHECK(r.mar.killed && has(st(), "\"halted\":true")); r.power_cycle(); CHECK(idle());      // 停機後才被拒絕：重開印表機就恢復
+    CHECK(print()); r.plat.offline = true; for (int i = 0; i < 60; i++) { fetched(); usleep(100000); } CHECK(!r.mar.killed && fetched() == 2 && !has(st(), "off_in")); r.plat.offline = false; CHECK(idle());      // 插座不在線上：不停機，也不會一直試
+    }
+    // 換成英文：通知和狀態跟著換
+    CHECK(set("{\"lang\":\"fr\"}").status == 400); CHECK(set("{\"lang\":\"en\"}").status == 200); CHECK(has(call(*r.api, "GET", "/api/settings").body, "\"lang\":\"en\"")); CHECK(good("\"spool\",\"grams\":0")); r.mar.rate_ = 1; CHECK(good("\"wiz_start\",\"kind\":\"advance\"")); CHECK(wait([&] { return pushed("Filament may run out"); })); CHECK(call(*r.api, "POST", "/api/stop").status == 200); CHECK(idle());
+  }
+  // 11：取代同名檔案時的各種失敗。任何情況都不能把舊的零件圖配上新的檔案，也不能說「沒有更換」卻其實換了
+  if (all || !strcmp(argv[2], "11")) {
+    std::string a = "G1 X01 Y01 E1\n", b = "G1 X99 Y99 E2\n"; for (int i = 0; i < 6; i++) { a += a; b += b; }
+    for (int mode = 0; mode < 6; mode++) {
+      Rig r(fmtf("swap%d", mode).c_str(), .1); std::string sf; const std::string file = r.sd + "/cube.gcode", old = r.sd + "/XLBOLD.BAK", meta = r.fs + "/meta"; CHECK(wait([&] { return r.pr.state().ready && r.pr.state().job == Job::Idle; }));
+      auto up = [&](const std::string &s) { CHECK(r.app->upload_begin("cube.gcode", s.size()).ok); CHECK(r.app->upload_write(s.data(), s.size())); return r.app->upload_finish(false, &sf); };
+      auto card = [&] { std::string x; read_file(file, x); return x; }; auto lock = [](const std::string &d, bool on) { CHECK(!chmod(d.c_str(), on ? 0555 : 0755)); };
+      CHECK(up(a).ok); CHECK(r.app->meta_for(sf, a.size()) != nullptr); r.port.names = 0; const std::string was = sf;
+      // 0 一直讀不到短檔名 1 換好之後才讀不到 2 換好之後讀不到而且收不回來 3 舊圖刪不掉 4 同 2，板子又重開 5 偶爾讀不到一次
+      const bool stuck = mode == 2 || mode == 4;
+      r.port.name_hook = [&, mode](int n) { if (mode == 5) return n % 2 == 0; if (mode == 3) return true; if (!mode) return false; if (n == 2 && stuck) lock(r.sd, true); return n < 2; };
+      if (mode == 3) lock(meta, true);
+      const OpResult x = up(b); r.port.name_hook = nullptr; lock(r.sd, false); lock(meta, false);
+      if (mode == 5) { CHECK(x.ok && card() == b); auto m = r.app->meta_for(sf, b.size()); CHECK(m && m->max_x == 99); continue; }
+      CHECK(!x.ok); CHECK(has(x.msg, "沒有更換") == (card() == a)); CHECK(exists(old) == stuck); if (stuck) CHECK(card() == b && has(x.msg, "先不要列印"));
+      CHECK(!r.mar.released());
+      if (mode == 4) r.reboot_esp(); CHECK(wait([&] { return r.pr.state().ready && r.pr.state().job == Job::Idle; }));
+      // 從螢幕開始列印：要嘛是對的圖，要嘛沒有圖
+      CHECK(r.mar.panel_start("cube.gcode")); CHECK(wait([&] { return r.app->job().active; })); usleep(1200000); { const auto j = r.app->job(); CHECK(!j.meta || j.meta->max_x == (card() == a ? 1 : 99)); if (mode == 3) CHECK(j.meta); }
+      r.mar.rate_ = 50; CHECK(wait([&] { return r.pr.state().job == Job::Idle && !r.app->job().active; }));
+      // 之後再傳一次就恢復正常，備份也收掉
+      CHECK(up(b).ok && card() == b && !exists(old)); { auto m = r.app->meta_for(sf, b.size()); CHECK(m && m->max_x == 99); }
+    }
+    // 紀錄寫不進去時不能默默重開
+    Rig r("n1", 10); cookie.clear(); CHECK(wait([&] { return r.pr.state().job == Job::Idle; })); CHECK(call(*r.api, "POST", "/api/setup", "{\"ssid\":\"x\",\"password\":\"password1\"}").status == 200); { const Reply x = call(*r.api, "POST", "/api/login", "{\"password\":\"password1\"}"); cookie = x.cookie.substr(0, x.cookie.find(';')); }
+    CHECK(!mkdir((r.fs + "/stats.json.new").c_str(), 0755)); const int n = r.plat.restarts; CHECK(has(call(*r.api, "POST", "/api/cmd", "{\"op\":\"serviced\"}").body, "還沒存"));
+    { const Reply x = call(*r.api, "POST", "/api/restart"); CHECK(x.status == 409 && has(x.body, "\"unsaved\":true") && r.plat.restarts == n); } CHECK(call(*r.api, "POST", "/api/cmd", "{\"op\":\"spool\",\"grams\":5}").status == 200);
+    CHECK(call(*r.api, "POST", "/api/restart?force=1").status == 200 && r.plat.restarts == n + 1);
+  }
+  // 12：標準模式的斷線與傳檔保護（第 7 輪審查找到的問題）
+  if (all || !strcmp(argv[2], "12")) {
+    Rig r("cut", .02); r.mar.old_fw = true; r.pr.disconnected(); r.pr.connected();
+    auto idle = [&] { return wait([&] { return r.pr.state().link == Link::Std && r.pr.state().job == Job::Idle; }); }; CHECK(idle());
+    std::string a = "G1 X1 Y1 E1\n", sf; for (int i = 0; i < 11; i++) a += a;
+    auto up = [&](const std::string &n, const std::string &s, bool p = false) { OpResult x = r.app->upload_begin(n, s.size()); if (!x.ok) return x; if (!r.app->upload_write(s.data(), s.size())) { x = {false, r.app->upload_why()}; r.app->upload_abort(); return x; } return r.app->upload_finish(p, &sf); };
+    auto op = [&](const std::string &o) { cJSON *j = cJSON_Parse(("{" + o + "}").c_str()); const PState s = r.pr.state(); if (s.job_id && !cJSON_HasObjectItem(j, "job")) cJSON_AddNumberToObject(j, "job", s.job_id); const OpResult x = r.app->control(cJSON_GetObjectItem(j, "op")->valuestring, j); cJSON_Delete(j); return x; };
+    // 列印中改溫度，指令送到一半 ESP32 沒電：不管斷在哪個位元組，溫度只能是原本的或完整的新值，列印也不受影響
+    CHECK(up("long.gcode", a, true).ok); CHECK(wait([&] { return r.pr.state().job == Job::Printing; })); const int ns = r.mar.starts; size_t len = 30;
+    for (size_t k = 0; k <= len; k++) {
+      r.mar.panel_cmd("M104 S210"); CHECK(wait([&] { return r.pr.state().job == Job::Printing && r.pr.state().ready; }));
+      { std::lock_guard<std::mutex> l(r.cut_m); r.cut = k; r.cut_at = "M104 S205"; }
+      std::thread t([&] { op("\"op\":\"temp\",\"nozzle\":205"); }); CHECK(wait([&] { return r.dead.load(); })); len = r.cut_len; usleep(20000);
+      r.pr.disconnected(); t.join(); r.reboot_esp(); CHECK(wait([&] { return r.pr.state().ready && r.pr.state().job == Job::Printing; }, 25000)); usleep(30000);
+      const double v = r.mar.target(); if (v != 210 && v != 205) printf("  斷在第 %zu 個位元組，溫度變成 %g\n", k, v); CHECK(v == 210 || v == 205); if (k < len - 4) CHECK(v == 210); CHECK(r.mar.printing() && r.mar.starts == ns);
+    }
+    // 沒斷線時，壞掉的一行會自動重送，不會執行錯的內容
+    r.mar.panel_cmd("M104 S210"); r.mar.garble = 1; CHECK(op("\"op\":\"temp\",\"nozzle\":207").ok); CHECK(r.mar.target() == 207); r.mar.garble = 0;
+    // 暫停時不說話的版本：重新接上之後不能當成閒置
+    r.mar.quiet_pause = true; CHECK(op("\"op\":\"pause\"").ok); r.reboot_esp(); CHECK(wait([&] { return r.pr.state().unsure; })); { std::string why; CHECK(!r.app->idle_ready(why) && has(why, "暫停中的列印")); } CHECK(!r.app->start_file(sf, r.app->job().size + 1).ok && r.mar.starts == ns); CHECK(has(r.app->state_json(), "\"unsure\":true"));
+    r.mar.panel_cmd("M24"); CHECK(wait([&] { return r.pr.state().job == Job::Printing && !r.pr.state().unsure; }, 12000)); CHECK(r.mar.starts == ns);
+    // 從螢幕停掉：檔案關了，自己就知道是閒置
+    CHECK(op("\"op\":\"pause\"").ok); r.reboot_esp(); CHECK(wait([&] { return r.pr.state().unsure; })); r.mar.input("M524\n", 5); CHECK(wait([&] { return r.pr.state().job == Job::Idle; }, 25000)); CHECK(!op("\"op\":\"still_idle\"").ok);
+    // 分不出來的版本：使用者看過才放行
+    r.mar.m27c = false; r.reboot_esp(); CHECK(wait([&] { return r.pr.state().unsure; })); CHECK(op("\"op\":\"still_idle\"").ok); CHECK(idle()); r.mar.m27c = true;
+    // 舊檔刪不掉：不能開始寫，也不能記成「沒傳完」，否則重開後會刪掉好的檔案
+    { CHECK(up("keep.gcode", "G1 X1 Y1 E1\nG1 X2 Y2 E2\n").ok); const std::string f = r.sd + "/" + sf; chmod(r.sd.c_str(), 0555); chmod(f.c_str(), 0444); CHECK(!up("keep.gcode", "G1 X9 Y9 E9\n").ok); CHECK(!exists(r.fs + "/partial.txt")); chmod(r.sd.c_str(), 0755); chmod(f.c_str(), 0644); r.reboot_esp(); if (!wait([&] { return r.pr.state().job == Job::Idle; }, 3000)) op("\"op\":\"still_idle\""); CHECK(idle()); usleep(600000); CHECK(exists(f)); }
+    // 上次沒傳完的還刪不掉：紀錄留著，不能被新的上傳蓋掉
+    { std::ofstream(r.sd + "/OLD12345.GCO") << "G1\n"; r.mar.sfn_of("OLD12345.GCO"); r.pause_tick(); std::ofstream(r.fs + "/partial.txt") << "OLD12345.GCO"; chmod(r.sd.c_str(), 0555); CHECK(!up("m.gcode", "G1 X1 Y1 E1\n").ok); CHECK(exists(r.fs + "/partial.txt")); chmod(r.sd.c_str(), 0755); CHECK(up("m.gcode", "G1 X1 Y1 E1\n").ok); CHECK(!exists(r.fs + "/partial.txt") && !exists(r.sd + "/OLD12345.GCO")); r.live = r.app.get(); }
+    // 重開後發現有沒傳完的檔案：背景不送任何會動到卡片的指令，也不能拿來印；使用者按了才刪
+    { std::ofstream(r.sd + "/OLD22222.GCO") << "G1\n"; r.mar.sfn_of("OLD22222.GCO"); r.reboot_esp([&] { std::ofstream(r.fs + "/partial.txt") << "OLD22222.GCO"; r.mar.clear_trace(); }); if (!wait([&] { return r.pr.state().job == Job::Idle; }, 3000)) op("\"op\":\"still_idle\""); CHECK(idle()); usleep(2500000);
+      for (auto &l : r.mar.trace()) if (has(l, "M30") || has(l, "M23") || has(l, "M28") || has(l, "M22 ") || has(l, "M112")) { printf("  背景送出 %s\n", l.c_str()); CHECK(false); }
+      CHECK(exists(r.sd + "/OLD22222.GCO") && has(r.app->state_json(), "\"left\":\"OLD22222.GCO\"")); const int ns2 = r.mar.starts; CHECK(!r.app->start_file("OLD22222.GCO", 3).ok && r.mar.starts == ns2);
+      CHECK(clean(*r.app).ok && !exists(r.sd + "/OLD22222.GCO") && !exists(r.fs + "/partial.txt") && !has(r.app->state_json(), "\"left\":")); }
+    // 換鮑率還沒完成：不能開始傳檔
+    r.plat.settled = false; CHECK(has(up("m.gcode", "G1 X1 Y1 E1\n").msg, "鮑率")); r.plat.settled = true;
+    // 準備傳檔時印表機剛好重開：之後要能恢復
+    { r.pause_tick(); { std::lock_guard<std::mutex> l(r.cut_m); r.cut_at = "M115"; r.cut = 0; } std::thread t([&] { r.pr.cmd("M115", 5000); }); CHECK(wait([&] { return r.dead.load(); })); std::string why; bool on = true; std::thread q([&] { on = r.pr.save_begin("Z.GCO", why); }); usleep(50000); r.dead = false; r.mar.reset_board(); t.join(); q.join(); CHECK(!on); CHECK(wait([&] { return r.pr.state().ready && r.pr.state().job == Job::Idle; }, 15000)); r.live = r.app.get(); }
+    // 行號後面沒有空格也要讀得懂；看不懂的整份拒絕
+    { std::string s; CHECK(up("n.gcode", "G1 X1 Y1 E1\nN2G1X50Y50E3\nN3 G1 X2 Y3 E5\n").ok); std::ifstream f(r.sd + "/" + sf); std::stringstream x; x << f.rdbuf(); CHECK(x.str() == "G1 X1 Y1 E1\r\nG1X50Y50E3\r\nG1 X2 Y3 E5\r\n"); auto m = r.app->meta_for(sf, x.str().size()); CHECK(m && m->max_x == 50); CHECK(has(up("n2.gcode", "G1 X1 Y1 E1\nNG1X50\n").msg, "行號看不懂")); }
+    // 很長的註解，不管網路怎麼切都一樣
+    for (size_t cut : {16u, 256u, 1024u, 5000u}) { const std::string s = "G1 X1 Y1 E1\n;" + std::string(700, 'x') + "\n  ;" + std::string(900, 'y') + "\nG1 X2 Y2 E2\n"; std::string got; GcodeScanner sc([](const char *, size_t) { return true; }); sc.lines = [&](const std::string &l) { got += l + "|"; return true; }; bool ok = true; for (size_t p = 0; p < s.size(); p += cut) ok = sc.write(s.data() + p, std::min(cut, s.size() - p)) && ok; CHECK(ok && sc.finish() && got == "G1 X1 Y1 E1|G1 X2 Y2 E2|"); }
+    { GcodeScanner sc([](const char *, size_t) { return true; }); sc.lines = [](const std::string &) { return true; }; const std::string s = "G1 X" + std::string(900, '1') + "\n"; CHECK(!sc.write(s.data(), s.size())); }
+    // 線路雜訊很多：檔案留著，但不自動開始
+    { std::string b; for (int i = 0; i < 300; i++) b += fmtf("G1 X%d Y%d E%d\n", i % 100, i % 90, i + 1); r.mar.noise = 15; const OpResult x = up("bad.gcode", b, true); r.mar.noise = 0; r.mar.garble = 0; CHECK(!x.ok && has(x.msg, "雜訊太多") && !r.mar.printing()); }
+    // 重傳同名檔案：開始寫之前就重開，紀錄不能害好的檔案被刪；紀錄清不掉時不能說成功
+    CHECK(up("keep.gcode", a).ok); const std::string keep = r.sd + "/" + sf; CHECK(exists(keep)); r.reboot_esp(); CHECK(idle()); usleep(1000000); CHECK(exists(keep));
+    // 舊的零件圖：清單是空的也要作廢；作廢不了就不能傳
+    { const std::string p(a), q = [&] { std::string z = a; for (size_t i = 0; (i = z.find("X1", i)) != std::string::npos; i++) z[i + 1] = '9'; return z; }(); CHECK(up("same.gcode", p).ok); const std::string sn = sf; const uint32_t n = p.size() + std::count(p.begin(), p.end(), '\n'); CHECK(r.app->meta_for(sn, n)); r.reboot_esp(); CHECK(idle());
+      chmod((r.fs + "/meta").c_str(), 0555); CHECK(!up("same.gcode", q).ok); chmod((r.fs + "/meta").c_str(), 0755); auto m = r.app->meta_for(sn, n); CHECK(m && m->max_x == 1); CHECK(up("same.gcode", q).ok); m = r.app->meta_for(sn, n); CHECK(m && m->max_x == 9); }
+    // 傳檔前手上還有指令：它的回答是它的，不能害傳檔等到逾時
+    { std::thread t([&] { for (int i = 0; i < 20; i++) r.pr.cmd("M115", 3000); }); const uint64_t t0 = r.plat.ms(); CHECK(up("busy.gcode", "G1 X1 Y1 E1\nG1 X2 Y2 E2\n").ok); CHECK(r.plat.ms() - t0 < 6000); t.join(); }
+  }
+  // 13：關插座的保護
+  for (int std_fw = 0; std_fw < 2; std_fw++) if (all || !strcmp(argv[2], std_fw ? "13s" : "13")) {
+    Rig r(std_fw ? "plug1" : "plug0", 3); if (std_fw) { r.mar.old_fw = true; r.pr.disconnected(); r.pr.connected(); } cookie.clear();
+    CHECK(call(*r.api, "POST", "/api/setup", "{\"ssid\":\"h\",\"wifi_pass\":\"12345678\",\"password\":\"password1\"}").status == 200); { const Reply x = call(*r.api, "POST", "/api/login", "{\"password\":\"password1\"}"); cookie = x.cookie.substr(0, x.cookie.find(';')); }
+    auto op = [&](const std::string &b) { return call(*r.api, "POST", "/api/cmd", "{\"op\":" + b + "}"); }; auto st = [&] { return call(*r.api, "GET", "/api/state").body; };
+    auto idle = [&] { return wait([&] { const PState s = r.pr.state(); return s.ready && s.job == Job::Idle && !r.mar.printing(); }, 30000); }; CHECK(idle());
+    CHECK(call(*r.api, "POST", "/api/settings", "{\"off_on\":true,\"off_url\":\"http://10.0.0.9/off\",\"ntfy_on\":true,\"ntfy_topic\":\"abc-test-123\"}").status == 200); r.app->off_wait_ms = 1000; r.app->off_gone_ms = 1000;
+    auto sent = [&] { std::lock_guard<std::mutex> l(r.plat.pm); return r.plat.fetched.size(); }; auto on_card = [&] { return !r.mar.released(); };
+    std::string s = "G28\n"; for (int i = 0; i < 300; i++) s += fmtf("G1 X%d Y%d E%d\n", 20 + i % 100, 20 + i % 90, i + 1);
+    CHECK(wait([&] { return r.pr.state().nozzle < 40; }, 60000));
+    // 正在加熱、溫度讀不到：手動按也不能關，而且卡片要還回去
+    CHECK(op("\"temp\",\"nozzle\":210").status == 200); { const Reply x = op("\"off_now\""); CHECK(x.status != 200 && sent() == 0); } CHECK(op("\"temp\",\"nozzle\":0").status == 200); CHECK(op("\"temp\",\"bed\":60").status == 200); CHECK(op("\"off_now\"").status != 200 && sent() == 0); CHECK(op("\"temp\",\"bed\":0").status == 200); CHECK(wait([&] { return r.pr.state().nozzle < 40; }, 60000)); CHECK(on_card());
+    // 溫度回報壞掉：舊的低溫不能算數。插座不在線上：不停機
+    { r.pause_tick(); r.mar.panel_cmd("M104 S210"); r.mar.bad_temp = true; CHECK(op("\"off_now\"").status != 200 && sent() == 0 && !r.mar.killed); r.mar.bad_temp = false; r.mar.panel_cmd("M104 S0"); r.live = r.app.get(); CHECK(wait([&] { return r.pr.state().nozzle < 40 && r.pr.state().nozzle_set == 0; }, 60000)); }
+    r.plat.offline = true; CHECK(op("\"off_now\"").status != 200 && sent() == 0 && !r.mar.killed && on_card() && !has(st(), "off_wait")); r.plat.offline = false; CHECK(op("\"temp\",\"nozzle\":30").status == 200 && op("\"temp\",\"nozzle\":0").status == 200);
+    if (std_fw) {                              // 一般的 Marlin 不能保證不切斷列印：不提供，也不會自動關
+      const Reply x = op("\"off_now\""); CHECK(x.status != 200 && has(x.body, "標準模式") && sent() == 0 && !r.mar.killed && on_card()); r.mar.rate_ = 20; CHECK(call(*r.api, "POST", "/api/upload?name=auto.gcode&print=1", s).status == 200); CHECK(idle()); CHECK(wait([&] { return !r.app->job().active; })); for (int i = 0; i < 25; i++) { r.app->notify_tick(); usleep(100000); } CHECK(sent() == 0 && !r.mar.killed && !has(st(), "off_in"));
+    } else {
+    // 印表機沒有停機、韌體太舊：都不關
+    r.mar.no_kill = true; CHECK(op("\"off_now\"").status != 200 && sent() == 0 && !has(st(), "off_wait")); r.mar.no_kill = false; CHECK(idle()); r.mar.no_off = true; CHECK(has(op("\"off_now\"").body, "韌體太舊") && sent() == 0 && !r.mar.killed); r.mar.no_off = false;
+    // 停機指令輪到之前剛好有人從螢幕開始列印：印表機自己拒絕，列印不受影響
+    CHECK(call(*r.api, "POST", "/api/upload?name=race.gcode", s).status == 200); r.mar.rate_ = .2; r.mar.panel_race = true; { const int a = r.mar.starts; CHECK(op("\"off_now\"").status != 200); CHECK(r.mar.starts == a + 1 && r.mar.printing() && !r.mar.killed && sent() == 0 && !has(st(), "off_wait")); } CHECK(wait([&] { return r.pr.state().job == Job::Printing; })); CHECK(call(*r.api, "POST", "/api/stop").status == 200); CHECK(idle()); r.mar.rate_ = 3; CHECK(wait([&] { return r.pr.state().nozzle < 40; }, 60000));
+    // 送出請求的同時有人想列印或加熱：一律擋下。從印表機螢幕重新載入卡片也開始不了
+    CHECK(call(*r.api, "POST", "/api/upload?name=p.gcode", s).status == 200); std::atomic<int> tried{0}; const std::string real = [&] { std::string n; if (DIR *d = opendir(r.sd.c_str())) { while (dirent *e = readdir(d)) if (e->d_name[0] != '.') n = e->d_name; closedir(d); } return n; }(); CHECK(!real.empty());
+    auto attack = [&] { tried++; std::thread([&] { CHECK(call(*r.api, "POST", "/api/upload?name=q.gcode&print=1", s).status != 200); CHECK(op("\"temp\",\"nozzle\":200").status != 200); CHECK(op("\"home\"").status != 200); }).join(); r.mar.panel_mount(); CHECK(!r.mar.panel_start(real)); r.mar.panel_cmd("M104 S200"); CHECK(r.mar.killed && !r.mar.printing() && r.mar.target() == 0); };
+    r.plat.on_fetch = attack; const int st0 = r.mar.starts; { const Reply x = op("\"off_now\""); CHECK(x.status == 200 && tried == 1 && sent() == 1); } CHECK(r.mar.starts == st0 && has(st(), "\"off_wait\":1")); CHECK(call(*r.api, "POST", "/api/upload?name=q.gcode&print=1", s).status != 200);
+    // 沒有真的斷電：說清楚；不會另外報一次「緊急停止」。重開印表機後一切照常
+    CHECK(wait([&] { r.app->notify_tick(); return has(st(), "\"off_wait\":2"); })); r.app->notify_tick(); { std::lock_guard<std::mutex> l(r.plat.pm); CHECK(!r.plat.pushed.empty() && has(r.plat.pushed.back(), "還有電")); for (auto &p : r.plat.pushed) CHECK(!has(p, "需要你處理")); }
+    { const Reply x = op("\"off_release\""); CHECK(x.status == 200 && has(x.body, "重開") == false && has(x.body, "關機再開機") && !has(st(), "off_wait")); } auto again = [&] { r.power_cycle(); return idle() && wait([&] { r.app->notify_tick(); return !has(st(), "off_wait"); }) && on_card() && wait([&] { return r.pr.state().has_temp; }); }; CHECK(again()); CHECK(op("\"temp\",\"nozzle\":30").status == 200 && op("\"temp\",\"nozzle\":0").status == 200);
+    // 連不上插座：不確定有沒有收到，停在停機，不自動重送
+    r.plat.on_fetch = nullptr; r.plat.fetch_result = 1; CHECK(op("\"off_now\"").status != 200 && has(st(), "off_wait") && r.mar.killed); r.plat.fetch_result = 0; usleep(1200000); r.app->notify_tick(); CHECK(sent() == 1); CHECK(again());
+    r.plat.fetch_result = 2; { const Reply x = op("\"off_now\""); CHECK(x.status != 200 && has(x.body, "關機再開機") && !has(st(), "off_wait")); } r.plat.fetch_result = 0; CHECK(again());
+    // 真的斷電又打開：自動解除
+    r.plat.on_fetch = [&] { r.power_cycle(); }; CHECK(op("\"off_now\"").status == 200); CHECK(idle()); CHECK(wait([&] { r.app->notify_tick(); return !has(st(), "off_wait"); })); CHECK(on_card()); r.plat.on_fetch = nullptr;
+    // 自動關：只送一次。沒收到也不重送，印表機停在安全的停機狀態，並通知使用者
+    auto wait_auto = [&] { r.mar.rate_ = 20; CHECK(call(*r.api, "POST", "/api/upload?name=auto.gcode&print=1", s).status == 200); CHECK(wait([&] { r.app->notify_tick(); return has(st(), "off_wait") || r.mar.killed; }, 60000)); }; auto spin = [&] { for (int i = 0; i < 25; i++) { r.app->notify_tick(); usleep(100000); } };
+    const size_t n0 = sent(); std::atomic<int> asked{0}; r.plat.on_fetch = [&] { asked++; }; r.plat.fetch_result = 1; wait_auto(); r.plat.fetch_result = 0; spin(); CHECK(asked == 1 && sent() == n0 && r.mar.killed && has(st(), "\"off_wait\":2")); CHECK(again());
+    r.plat.on_fetch = [&] { r.power_cycle(); }; r.mar.rate_ = 20; CHECK(call(*r.api, "POST", "/api/upload?name=auto.gcode&print=1", s).status == 200); CHECK(wait([&] { r.app->notify_tick(); return sent() == n0 + 1; }, 60000)); CHECK(idle()); CHECK(wait([&] { r.app->notify_tick(); return !has(st(), "off_wait"); })); spin(); CHECK(sent() == n0 + 1);
+    }
+    // 沒印完也要照進度扣線材
+    r.plat.on_fetch = nullptr; r.mar.rate_ = 1; CHECK(op("\"spool\",\"grams\":500").status == 200); { const std::string big = [&] { std::string z; for (int i = 0; i < 20; i++) z += s; return z + "; filament used [g] = 100\n"; }(); CHECK(call(*r.api, "POST", "/api/upload?name=big.gcode&print=1", big).status == 200); } CHECK(wait([&] { return r.app->job().meta && r.pr.state().pos > 8000; }, 40000)); CHECK(call(*r.api, "POST", "/api/stop").status == 200); CHECK(idle()); CHECK(wait([&] { return !r.app->job().active; })); { const std::string x = st(); const double g = atof(x.c_str() + x.find("\"spool\":") + 8); if (!(g < 497 && g > 420)) printf("  剩 %g g\n", g); CHECK(g < 497 && g > 420); }
+  }
+  // 14：校正精靈與零件圖的保護
+  for (int std_fw = 0; std_fw < 2; std_fw++) if (all || !strcmp(argv[2], std_fw ? "14s" : "14")) {
+    Rig r(std_fw ? "keep1" : "keep0", 1); if (std_fw) { r.mar.old_fw = true; r.pr.disconnected(); r.pr.connected(); } cookie.clear();
+    CHECK(call(*r.api, "POST", "/api/setup", "{\"ssid\":\"h\",\"wifi_pass\":\"12345678\",\"password\":\"password1\"}").status == 200); auto login = [&] { cookie.clear(); const Reply x = call(*r.api, "POST", "/api/login", "{\"password\":\"password1\"}"); cookie = x.cookie.substr(0, x.cookie.find(';')); }; login();
+    auto op = [&](const std::string &b) { return call(*r.api, "POST", "/api/cmd", "{\"op\":" + b + "}"); }; auto st = [&] { return call(*r.api, "GET", "/api/state").body; }; auto stop = [&] { return call(*r.api, "POST", "/api/stop").status == 200; };
+    auto idle = [&] { return wait([&] { const PState s = r.pr.state(); return s.ready && s.job == Job::Idle && !r.mar.printing(); }, 30000); }; CHECK(idle()); auto same = [&] { return r.mar.get("fx") == 40 && r.mar.get("fy") == 40 && r.mar.get("ap") == 1000; };
+    auto tests = [&] { int n = 0; if (DIR *d = opendir(r.sd.c_str())) { while (dirent *e = readdir(d)) n += starts_with(e->d_name, "PF"); closedir(d); } return n; }; const std::string wj = r.fs + "/wizard.json", start = "\"wiz_start\",\"kind\":\"shaper\"";
+    // 不知道床面大小、原點在中央：不能印
+    r.mar.no_area = true; r.power_cycle(); CHECK(idle()); usleep(400000); CHECK(has(op(start).body, "床面多大")); CHECK(call(*r.api, "POST", "/api/settings", "{\"bed_x\":120,\"bed_y\":120}").status == 200); r.mar.origin = -110; CHECK(has(op(start).body, "原點")); r.mar.origin = 0; CHECK(op(start).status == 200); CHECK(stop() && idle()); CHECK(wait([&] { return !has(st(), "\"wiz\"") && same(); })); r.mar.no_area = false; r.power_cycle(); CHECK(idle()); CHECK(wait([&] { return r.pr.state().zero_origin; }));
+    // 一般的 Marlin 刪檔時不管有沒有剛開始的列印：標準模式不在背景刪，板子重開也不碰卡片，要使用者按了才刪
+    auto cleaned = [&] {
+      if (!std_fw) return wait([&] { return tests() == 0; }, 40000);
+      if (!wait([&] { return has(st(), "\"left\":"); })) return false;
+      const int n = tests(); usleep(2500000); if (tests() != n || !n) return false;
+      return clean(*r.app).ok && tests() == 0 && !has(st(), "\"left\":");
+    };
+    // 測試件用完就刪，也不能從清單直接印；檔名也不能拿來用
+    CHECK(cleaned()); CHECK(op(start).status == 200 && tests() == 1); CHECK(wait([&] { return r.app->job().exact; })); const std::string tf = r.app->job().sfn; const uint32_t tz = r.app->job().size; CHECK(stop() && idle()); CHECK(op(fmtf("\"start\",\"file\":\"%s\",\"size\":%u", tf.c_str(), (unsigned)tz)).status != 200); CHECK(!has(call(*r.api, "GET", "/api/history").body, ("\"file\":\"" + tf).c_str())); CHECK(call(*r.api, "POST", "/api/upload?name=pfshaper.gco", "G1 X1 Y1 E1\n").status != 200); CHECK(cleaned());
+    // 參數還沒還原時，任何會存檔的動作都要先還原
+    for (const char *o : {"\"level\"", "\"save\"", "\"gcode\",\"line\":\"M500\""}) { CHECK(op(start).status == 200); CHECK(wait([&] { return r.mar.get("ap") == 2000; }, 20000)); { r.pause_tick(); CHECK(stop() && idle()); CHECK(op(o).status == 200); CHECK(same() && r.mar.saved("ap") == 1000 && r.mar.saved("fx") == 40); r.live = r.app.get(); } CHECK(wait([&] { return !has(st(), "\"wiz\""); })); }
+    // 紀錄寫不進去：不能說已經還原，也不能讓人選；之後恢復正常
+    CHECK(op(start).status == 200); CHECK(wait([&] { return r.mar.get("ap") == 2000; }, 20000)); chmod(r.fs.c_str(), 0555); r.mar.rate_ = 100; CHECK(wait([&] { return !r.app->job().active; }, 30000)); usleep(800000); CHECK(!has(st(), "\"state\":\"choose\"")); CHECK(op("\"home\"").status != 200); chmod(r.fs.c_str(), 0755); CHECK(wait([&] { return has(st(), "\"state\":\"choose\""); }, 20000)); CHECK(same());
+    // 舊畫面的選擇不能用在新的一次；選好後紀錄清不掉，重開也不會把選的值改回去
+    CHECK(op("\"wiz_pick\",\"x\":0,\"id\":12345").status != 200 && op("\"wiz_cancel\",\"id\":12345").status != 200); chmod(r.fs.c_str(), 0555); { const Reply x = op("\"wiz_pick\",\"x\":0"); CHECK(x.status == 200 && has(x.body, "還沒存進板子")); } CHECK(r.mar.get("fx") == 20 && r.mar.saved("fx") == 20); r.reboot_esp([&] { chmod(r.fs.c_str(), 0755); }); login(); CHECK(idle()); r.mar.rate_ = 50; CHECK(call(*r.api, "POST", "/api/upload?name=n.gcode&print=1", "G1 X1 Y1 E1\nG1 X2 Y2 E2\n").status == 200); CHECK(idle()); CHECK(r.mar.get("fx") == 20); if (has(st(), "\"wiz\"")) CHECK(op("\"wiz_cancel\"").status == 200);
+    // 紀錄壞掉：請印表機讀回存好的設定
+    r.mar.panel_cmd("M593 X F99"); r.reboot_esp([&] { std::ofstream(wj) << "{\"kind\":0,"; }); login(); CHECK(idle()); CHECK(wait([&] { return r.mar.get("fx") == 20 && !has(st(), "\"wiz\"") && !exists(wj); }));
+    // 紀錄少了內容：不能當成已經還原
+    for (const char *j : {"{}", "{\"id\":5,\"kind\":0,\"st\":1,\"dirty\":true,\"vals\":[20,30],\"old\":[40,40],\"n\":4,\"cmds\":[\"M593 X F40.00 D0.150\",\"M593 Y F40.00 D0.150\"]}", "{\"id\":5,\"kind\":0,\"st\":2,\"dirty\":false}"}) { r.mar.panel_cmd("M593 X F99"); r.mar.panel_cmd("M204 P2000"); r.reboot_esp([&] { std::ofstream(wj) << j; }); login(); CHECK(idle()); CHECK(wait([&] { return r.mar.get("fx") == 20 && r.mar.get("ap") == 1000 && !has(st(), "\"wiz\"") && !exists(wj); })); }
+    // 設定的床面比印表機說的大：以小的為準
+    CHECK(call(*r.api, "POST", "/api/settings", "{\"bed_x\":400,\"bed_y\":400}").status == 200); CHECK(op(start).status == 200); { std::string g; double my = 0; if (DIR *d = opendir(r.sd.c_str())) { while (dirent *e = readdir(d)) if (starts_with(e->d_name, "PF")) read_file(r.sd + "/" + e->d_name, g, 9000000); closedir(d); } std::stringstream x(g); for (std::string l; std::getline(x, l);) { const size_t p = l.find(" Y"); if (starts_with(l, "G1") && p != std::string::npos) my = std::max(my, atof(l.c_str() + p + 2)); } CHECK(my > 50 && my <= r.pr.state().area_y); } CHECK(stop() && idle()); CHECK(wait([&] { return !has(st(), "\"wiz\""); }));
+    // 前一個測試檔還刪不掉：不能開始另一種測試而忘了它
+    { r.pause_tick(); const int left = tests(); if (left) { chmod(r.sd.c_str(), 0555); CHECK(has(op("\"wiz_start\",\"kind\":\"advance\"").body, "刪不掉")); chmod(r.sd.c_str(), 0755); } CHECK(op("\"wiz_start\",\"kind\":\"advance\"").status == 200 && tests() == 1); r.live = r.app.get(); CHECK(stop() && idle()); CHECK(wait([&] { return !has(st(), "\"wiz\""); })); }
+    CHECK(op("\"wiz_start\",\"kind\":\"advance\",\"lo\":0,\"hi\":2.5").status != 200);
+    if (std_fw) continue;
+    // 刪檔後同名同大小的新檔案換不乾淨，重開之後也不能配到舊圖
+    std::string a = "G1 X01 Y01 E1\n", b = "G1 X99 Y99 E2\n", sf; for (int i = 0; i < 6; i++) { a += a; b += b; } auto up = [&](const std::string &s) { CHECK(r.app->upload_begin("cube.gcode", s.size()).ok); CHECK(r.app->upload_write(s.data(), s.size())); return r.app->upload_finish(false, &sf); };
+    r.mar.rate_ = .1; CHECK(up(a).ok); const std::string was = sf; r.reboot_esp(); login(); CHECK(idle()); CHECK(r.app->delete_file(was).ok); CHECK(!r.app->meta_for(was, a.size())); CHECK(up(a).ok); r.reboot_esp(); login(); CHECK(idle());
+    r.port.names = 0; r.port.name_hook = [&](int n) { if (n == 2) chmod(r.sd.c_str(), 0555); return n < 2; }; CHECK(!up(b).ok); r.port.name_hook = nullptr; chmod(r.sd.c_str(), 0755); r.reboot_esp(); login(); CHECK(idle()); CHECK(!r.app->meta_for(was, a.size())); CHECK(up(b).ok); { auto m = r.app->meta_for(sf, b.size()); CHECK(m && m->max_x == 99); } CHECK(!exists(r.fs + "/nometa.json"));
+  }
+  // 15：第 10 輪審查找到的問題
+  if (all || !strcmp(argv[2], "15")) {
+    std::vector<std::thread> ts; auto part = [&](std::function<void()> f) { ts.emplace_back(std::move(f)); };
+    auto ready = [](Rig &r, bool std_fw) { if (std_fw) { r.mar.old_fw = true; r.pr.disconnected(); r.pr.connected(); } return wait([&] { const PState s = r.pr.state(); return s.ready && s.job == Job::Idle && s.has_temp && s.link == (std_fw ? Link::Std : Link::Ok); }, 15000); };
+    auto put = [](Rig &r, const std::string &f, const char *body) { std::ofstream(r.sd + "/" + f) << body; r.mar.sfn_of(f); };
+    const std::string A = [] { std::string a = "G1 X1 Y1 E1\n"; for (int i = 0; i < 9; i++) a += a; return a; }();
+    auto up = [&](Rig &r, const std::string &n, bool p, std::string *sf) { OpResult x = r.app->upload_begin(n, A.size()); if (!x.ok) return x; if (!r.app->upload_write(A.data(), A.size())) { x = {false, r.app->upload_why()}; r.app->upload_abort(); return x; } return r.app->upload_finish(p, sf); };
+    part([&] {      // 暫停的 ok 和「Not SD printing」一起到：是暫停，不是印完，不能開始另一個列印
+      Rig r("pause", .02); CHECK(ready(r, true)); r.pause_tick(); std::string sf; CHECK(up(r, "a.gcode", true, &sf).ok); CHECK(wait([&] { return r.pr.state().job == Job::Printing; })); r.mar.quiet_pause = true;
+      r.hook([&](const std::string &x) { if (has(x, "M25")) r.glue = true; }); const uint32_t job = r.pr.state().job_id; CHECK(r.app->pause(job).ok); CHECK(!r.glue && r.pr.state().job == Job::Paused); r.hook(nullptr);
+      CHECK(!r.app->start_file(sf, 0).ok && r.mar.starts == 1); usleep(2500000); CHECK(r.pr.state().job == Job::Paused && r.pr.state().job_id == job); CHECK(r.app->resume(job).ok); CHECK(wait([&] { return r.mar.printing(); }));
+      // ok 沒收到：之後的回報不能當成印完
+      const int ns = r.mar.starts; r.hook([&](const std::string &x) { if (has(x, "M25")) r.drop = true; }); CHECK(!r.app->pause(job).ok || r.pr.state().job == Job::Paused); CHECK(!r.drop && !r.mar.printing()); r.hook(nullptr); CHECK(wait([&] { return r.pr.state().job == Job::Paused; }, 40000)); CHECK(!r.app->start_file(sf, 0).ok && r.mar.starts == ns);
+      CHECK(r.pr.stop_print(job)); CHECK(wait([&] { return r.pr.state().job == Job::Idle; }));
+    });
+    part([&] {      // 暫停還在排隊時又往前印了一段：不能因此忘了正在暫停
+      Rig r("queued", .02); CHECK(ready(r, true)); r.pause_tick(); std::string sf; CHECK(up(r, "a.gcode", true, &sf).ok); CHECK(wait([&] { return r.pr.state().job == Job::Printing && r.pr.state().pos; })); r.mar.quiet_pause = true;
+      r.hook([&](const std::string &x) { if (has(x, "M25")) r.glue = true; }); const PState s0 = r.pr.state(); r.hold = true; CHECK(wait([&] { return r.held.load(); })); std::atomic<bool> ok{false}; std::thread t([&] { ok = r.app->pause(s0.job_id).ok; });
+      CHECK(wait([&] { return r.pr.state().pos > s0.pos + 20; })); r.hold = false; t.join(); CHECK(ok && r.pr.state().job == Job::Paused); CHECK(!r.app->start_file(sf, 0).ok && r.mar.starts == 1);
+    });
+    for (int mode = 0; mode < 2; mode++) part([&, mode] {      // 第一個暫停的回答沒收到，又按一次（同時按，或等逾時再按）：不能忘了可能已經暫停
+      Rig r(mode ? "again1" : "again0", .02); CHECK(ready(r, true)); r.pause_tick(); std::string sf; CHECK(up(r, "a.gcode", true, &sf).ok); CHECK(wait([&] { return r.pr.state().job == Job::Printing && r.pr.state().pos; })); r.mar.quiet_pause = true; const uint32_t job = r.pr.state().job_id;
+      std::atomic<int> n{0}; r.hook([&](const std::string &x) { if (has(x, "M25") && !n++) r.drop = true; }); auto ask = [&] { r.app->pause(job); };
+      std::thread a(ask); CHECK(wait([&] { return n && !r.drop && !r.mar.printing(); })); if (mode) CHECK(r.pr.pause_print(1, job) == CmdStatus::Pending); else usleep(300000); std::thread b(ask);
+      for (int i = 0; i < 100; i++) { CHECK(r.pr.state().job != Job::Idle); usleep(20000); } CHECK(!r.app->start_file(sf, 0).ok && r.mar.starts == 1); a.join(); b.join(); CHECK(wait([&] { return r.pr.state().job == Job::Paused; }, 30000)); CHECK(!r.app->start_file(sf, 0).ok && r.mar.starts == 1); r.hook(nullptr); CHECK(r.app->resume(job).ok && r.mar.starts == 1);
+    });
+    part([&] {      // 沒有回答之後重新對齊、還沒看到回報時又按一次：同樣不能忘
+      Rig r("again2", .02); CHECK(ready(r, true)); r.pause_tick(); std::string sf; CHECK(up(r, "a.gcode", true, &sf).ok); CHECK(wait([&] { return r.pr.state().job == Job::Printing && r.pr.state().pos; })); r.mar.input("M27 S0\n", 7); r.mar.quiet_pause = true; const uint32_t job = r.pr.state().job_id;
+      std::atomic<int> n{0}; r.hook([&](const std::string &x) { if (has(x, "M25") && !n++) r.drop = true; }); r.app->pause(job); CHECK(!r.mar.printing()); CHECK(r.pr.state().job != Job::Idle);
+      if (r.pr.state().job == Job::Printing) r.app->pause(job); CHECK(wait([&] { return r.pr.state().job == Job::Paused; }, 40000)); CHECK(!r.app->start_file(sf, 0).ok && r.mar.starts == 1); r.hook(nullptr);
+    });
+    part([&] {      // 暫停送到之前就印完了：是印完，不能卡在暫停
+      Rig r("eof", .5); CHECK(ready(r, true)); r.pause_tick(); std::string sf; CHECK(up(r, "a.gcode", true, &sf).ok); CHECK(wait([&] { return r.pr.state().job == Job::Printing; })); r.hook([&](const std::string &x) { if (has(x, "M25")) CHECK(!r.mar.printing()); });
+      r.hold = true; CHECK(wait([&] { return r.held.load(); })); const uint32_t job = r.pr.state().job_id; r.mar.input("M27 S0\n", 7); std::string msg; std::thread t([&] { msg = r.app->pause(job).msg; }); CHECK(wait([&] { return !r.mar.printing(); }, 20000)); usleep(100000); r.hold = false; t.join(); CHECK(wait([&] { return r.pr.state().job == Job::Idle; })); CHECK(!r.mar.printing()); if (has(msg, "沒有連線")) puts(msg.c_str()); CHECK(!has(msg, "沒有連線"));
+    });
+    auto cfg = [](Rig &r) { auto c = r.app->settings(); c.off_url = "http://10.0.0.9/off"; c.off_on = true; CHECK(r.app->save_settings(c, false)); };
+    auto fetched = [](Rig &r) { std::lock_guard<std::mutex> l(r.plat.pm); return r.plat.fetched.size(); };
+    part([&] {      // 關電源的要求還沒輪到，印表機就因為別的原因停機：是緊急狀況，不能關插座
+      Rig r("emerg", 1); CHECK(ready(r, false)); r.pause_tick(); cfg(r); r.hook([&](const std::string &x) { if (has(x, "M7992")) { r.mar.panel_cmd("M104 S210"); r.mar.input("M112\n", 5); } });
+      const OpResult x = r.app->control("off_now", nullptr); CHECK(!x.ok && fetched(r) == 0 && !r.app->off_waiting()); CHECK(wait([&] { return r.pr.state().halted; })); bool push; CHECK(has(r.app->attention(r.pr.state(), push), "關機再開機") && push);
+    });
+    part([&] {      // 另一台主機正在列印：沒有開著的 SD 檔案，也要拒絕
+      Rig r("host", 1); CHECK(ready(r, false)); r.pause_tick(); cfg(r); r.mar.serial_job = true; CHECK(!r.app->control("off_now", nullptr).ok && !r.mar.killed && fetched(r) == 0); r.mar.serial_job = false; CHECK(r.app->control("off_now", nullptr).ok && r.mar.killed && fetched(r) == 1);
+    });
+    part([&] {      // 印表機正在忙，停機要求晚了才執行：不關插座，也要說清楚為什麼停機
+      Rig r("late", 1); CHECK(ready(r, false)); r.pause_tick(); cfg(r); r.hook([&](const std::string &x) { if (has(x, "M7992")) { r.slow = true; r.mar.panel_cmd("G28"); } });
+      for (int other = 0; other < 2; other++) {      // 等的時候又真的緊急停機：要說真正的原因
+      if (other) { r.power_cycle(); CHECK(wait([&] { return r.pr.state().ready && r.pr.state().job == Job::Idle && r.pr.state().has_temp; })); r.hook([&](const std::string &x) { if (has(x, "M7992")) { r.slow = true; r.mar.panel_cmd("G28"); } }); }
+      CHECK(!r.app->control("off_now", nullptr).ok && fetched(r) == 0 && !r.app->off_waiting()); r.hook(nullptr); if (other) { r.mar.input("M112\n", 5); CHECK(wait([&] { return r.pr.state().halted; })); r.slow = false; bool push; CHECK(!has(r.app->attention(r.pr.state(), push), "插座") && push && fetched(r) == 0); continue; }
+      CHECK(wait([&] { r.app->notify_tick(); return r.pr.state().halted; }, 30000)); r.slow = false; bool push; CHECK(has(r.app->attention(r.pr.state(), push), "插座沒有關") && push && fetched(r) == 0);
+      }
+      r.power_cycle(); CHECK(wait([&] { return r.pr.state().ready && r.pr.state().job == Job::Idle; })); r.app->notify_tick(); r.mar.input("M112\n", 5); CHECK(wait([&] { return r.pr.state().halted; })); bool push; CHECK(!has(r.app->attention(r.pr.state(), push), "插座"));
+    });
+    part([&] {      // 強化版韌體沒有的功能，包在裡面執行也要說不支援
+      Rig r("unsup", 1); CHECK(ready(r, false)); r.pause_tick(); r.mar.no_tune = true; const CmdResult x = r.pr.idle_cmd("M900"); CHECK(!x.ok() && x.refused == "unsupported"); r.mar.no_tune = false; CHECK(r.pr.idle_cmd("M900").ok());
+    });
+    part([&] {      // 清單讀不完整：不能當成已經刪掉。之後出現也不能印，重新傳完才行
+      Rig r("susp", 5); CHECK(ready(r, true)); std::string sf; CHECK(up(r, "a.gcode", false, &sf).ok); const std::string full = r.sd + "/" + sf; r.pause_tick(); r.reboot_esp([&] { std::ofstream(r.fs + "/partial.txt") << sf; }); r.pause_tick(); CHECK(ready(r, true)); OpResult res;
+      CHECK(!has(r.app->files_json(true, res), sf.c_str())); chmod(r.sd.c_str(), 0); clean(*r.app); chmod(r.sd.c_str(), 0755); CHECK(!exists(r.fs + "/partial.txt") && exists(full));
+      for (int i = 0; i < 2; i++) { CHECK(!has(r.app->files_json(true, res), ("\"file\":\"" + sf).c_str())); CHECK(has(r.app->state_json(), ("\"left\":\"" + sf).c_str())); for (auto &n : {sf, lower(sf), "/" + sf}) CHECK(!r.app->start_file(n, 9).ok); if (!i) { r.reboot_esp(); r.pause_tick(); if (!ready(r, true)) CHECK(r.app->control("still_idle", nullptr).ok); } }
+      CHECK(r.mar.starts == 0); CHECK(up(r, "a.gcode", false, &sf).ok); CHECK(!exists(r.fs + "/suspect.txt") && has(r.app->files_json(true, res), ("\"file\":\"" + sf).c_str()) && !has(r.app->state_json(), "\"left\":"));
+      // 使用者按刪除：真的刪掉才解除
+      r.reboot_esp([&] { std::ofstream(r.fs + "/suspect.txt") << lower(sf) << "\n"; }); r.pause_tick(); if (!ready(r, true)) CHECK(r.app->control("still_idle", nullptr).ok); r.app->files_json(true, res); CHECK(clean(*r.app).ok && !exists(full) && !exists(r.fs + "/suspect.txt") && !has(r.app->state_json(), "\"left\":"));
+    });
+    part([&] {      // 紀錄讀不到：不知道是哪個檔案，先都不能印；使用者清除之後才恢復
+      Rig r("lost", 5); CHECK(ready(r, true)); put(r, "LEFT0001.GCO", "G1 X8 Y8 E1\n"); const std::string mark = r.fs + "/partial.txt"; r.reboot_esp([&] { std::ofstream(mark) << "LEFT0001.GCO"; chmod(mark.c_str(), 0); }); r.pause_tick(); CHECK(ready(r, true)); OpResult res; r.app->files_json(true, res);
+      CHECK(has(r.app->state_json(), "\"left\":\"?\"")); CHECK(has(r.app->start_file("LEFT0001.GCO", 12).msg, "紀錄") && r.mar.starts == 0); std::string sf; CHECK(!up(r, "a.gcode", true, &sf).ok); chmod(mark.c_str(), 0644); CHECK(has(r.app->start_file("LEFT0001.GCO", 12).msg, "沒有傳完")); chmod(mark.c_str(), 0);
+      CHECK(!clean(*r.app).ok);      // 按下時畫面還是舊的：不動作，先換成新的畫面
+      const OpResult x = clean(*r.app); CHECK(x.ok && has(x.msg, "重新上傳")); CHECK(!has(r.app->state_json(), "\"left\":") && up(r, "a.gcode", false, &sf).ok);
+    });
+    part([&] {      // 紀錄壞了或滿了：先都不能印，清除之後才恢復。清除紀錄不會刪檔案
+      Rig r("torn", 5); CHECK(ready(r, true)); put(r, "LEFT0001.GCO", "G1 X8 Y8 E1\n"); const std::string sus = r.fs + "/suspect.txt", mark = r.fs + "/partial.txt"; OpResult res; std::string sf, many; for (int i = 0; i < 64; i++) many += fmtf("old%05d.gco\n", i);
+      for (int k = -1; k < 3; k++) { r.pause_tick(); r.reboot_esp([&] { std::ofstream(sus) << (k < 0 ? "" : k == 0 ? "left0001.gco" : k == 1 ? "LEFT0001.GCO\n" : many.c_str()); if (k == 2) std::ofstream(mark) << "NEW00001.GCO"; }); r.pause_tick(); CHECK(ready(r, true)); r.app->files_json(true, res);
+        CHECK(has(r.app->state_json(), "\"left\":\"?\"") && !r.app->start_file("LEFT0001.GCO", 12).ok && !up(r, "a.gcode", false, &sf).ok && r.mar.starts == 0); CHECK(clean(*r.app).ok && !exists(sus) && exists(r.sd + "/LEFT0001.GCO")); }
+      CHECK(has(r.app->state_json(), "\"left\":\"NEW00001.GCO\"")); CHECK(has(clean(*r.app).msg, "不能確定")); CHECK(up(r, "a.gcode", false, &sf).ok);
+    });
+    part([&] {      // 兩個要處理的檔案：一次只刪畫面上說的那一個
+      Rig r("two", 5); CHECK(ready(r, true)); put(r, "ABCE1234.GCO", "G1 X8 Y8 E1\n"); put(r, "XYZF5678.GCO", "G1 X8 Y8 E1\n"); r.pause_tick(); r.reboot_esp([&] { std::ofstream(r.fs + "/partial.txt") << "ABCE1234.GCO"; std::ofstream(r.fs + "/suspect.txt") << "xyzf5678.gco\n"; }); r.pause_tick(); CHECK(ready(r, true)); OpResult res; r.app->files_json(true, res);
+      auto del = [&](const char *f) { cJSON *j = cJSON_CreateObject(); cJSON_AddStringToObject(j, "file", f); const OpResult x = r.app->control("clean_left", j); cJSON_Delete(j); return x.ok; };
+      CHECK(!r.app->control("clean_left", nullptr).ok && exists(r.sd + "/ABCE1234.GCO")); CHECK(!del("XYZF5678.GCO")); CHECK(del("ABCE1234.GCO") && !exists(r.sd + "/ABCE1234.GCO") && exists(r.sd + "/XYZF5678.GCO")); CHECK(!del("ABCE1234.GCO")); CHECK(has(r.app->state_json(), "\"left\":\"XYZF5678.GCO\"")); CHECK(del("XYZF5678.GCO") && !exists(r.sd + "/XYZF5678.GCO") && !has(r.app->state_json(), "\"left\":"));
+    });
+    part([&] {      // 重新傳好了，紀錄卻改不掉：標準模式算失敗並刪掉；強化模式可以印，也會解除
+      Rig r("keep", 5); CHECK(ready(r, true)); r.pause_tick(); std::string sf; OpResult res; CHECK(up(r, "a.gcode", false, &sf).ok); const std::string sus = r.fs + "/suspect.txt", two = lower(sf) + "\nother001.gco\n"; r.reboot_esp([&] { std::ofstream(sus) << two; }); r.pause_tick(); if (!ready(r, true)) CHECK(r.app->control("still_idle", nullptr).ok);
+      CHECK(system(("mkdir '" + sus + ".new'").c_str()) == 0); CHECK(!up(r, "a.gcode", false, &sf).ok); rmdir((sus + ".new").c_str()); CHECK(!has(r.app->files_json(true, res), sf.c_str())); CHECK(up(r, "a.gcode", false, &sf).ok && has(r.app->files_json(true, res), sf.c_str()));
+      Rig e("keep2", 5); CHECK(ready(e, false)); e.pause_tick(); CHECK(up(e, "b.gcode", false, &sf).ok); e.reboot_esp([&] { std::ofstream(e.fs + "/suspect.txt") << lower(sf) << "\n"; }); e.pause_tick(); CHECK(ready(e, false)); CHECK(!has(e.app->files_json(true, res), ("\"file\":\"" + sf).c_str())); CHECK(up(e, "b.gcode", false, &sf).ok && has(e.app->files_json(true, res), ("\"file\":\"" + sf).c_str()) && !exists(e.fs + "/suspect.txt"));
+      // 兩種紀錄都有這個檔名、又改不掉：這段期間可以用，重讀紀錄也不會又被擋或被刪；之後自動補寫
+      const std::string es = e.fs + "/suspect.txt"; e.reboot_esp([&] { std::ofstream(es) << lower(sf) << "\nother001.gco\n"; std::ofstream(e.fs + "/partial.txt") << sf; }); e.pause_tick(); CHECK(ready(e, false)); CHECK(system(("mkdir '" + es + ".new'").c_str()) == 0);
+      { const OpResult x = up(e, "b.gcode", false, &sf); CHECK(x.ok && has(x.msg, "還沒存進")); } CHECK(has(e.app->files_json(true, res), ("\"file\":\"" + sf).c_str()) && !has(e.app->state_json(), "\"left\":")); clean(*e.app); CHECK(exists(e.sd + "/b.gcode")); CHECK(has(e.app->files_json(true, res), ("\"file\":\"" + sf).c_str()));
+      rmdir((es + ".new").c_str()); e.live = e.app.get(); CHECK(wait([&] { std::ifstream f(es); std::stringstream x; x << f.rdbuf(); return x.str() == "other001.gco\n"; }, 20000)); CHECK(!exists(e.fs + "/partial.txt"));
+    });
+    part([&] {      // 紀錄還沒清掉的完整檔案，換成一般的 Marlin 又重傳同名、傳到一半：不能印，要刪掉
+      for (int m = 0; m < 2; m++) {
+        Rig r(m ? "reuse1" : "reuse0", 5); CHECK(ready(r, false)); r.pause_tick(); const std::string sfn = "ABC0C1BA.GCO", sus = r.fs + "/suspect.txt", mark = r.fs + "/partial.txt"; std::string sf, body = "G1 X1 Y1 E1\n"; for (int i = 0; i < 6; i++) body += body;
+        r.reboot_esp([&] { std::ofstream(sus) << lower(sfn) << "\nother001.gco\n"; }); r.pause_tick(); CHECK(ready(r, false)); if (m) CHECK(!mkdir((sus + ".new").c_str(), 0755));
+        CHECK(r.app->upload_begin(sfn, body.size(), -1, true).ok && r.app->upload_write(body.data(), body.size())); { const OpResult x = r.app->upload_finish(false, &sf); CHECK(x.ok && sf == sfn && has(x.msg, "還沒存進") == !!m); }
+        r.mar.old_fw = true; r.pr.disconnected(); r.pr.connected(); CHECK(ready(r, true)); CHECK(r.app->upload_begin("ABCE1234.GCO", body.size()).ok && r.app->upload_write(body.data(), body.size() / 2)); { std::ifstream f(mark); std::string n; f >> n; CHECK(n == sfn); }
+        r.app->upload_abort(); OpResult res; CHECK(!has(r.app->files_json(true, res), ("\"file\":\"" + sfn).c_str())); CHECK(!r.app->start_file(sfn, 0).ok && r.mar.starts == 0); CHECK(!exists(r.sd + "/" + sfn) || has(r.app->state_json(), "\"left\":"));
+      }
+    });
+    part([&] {      // 剛傳完時一時讀不到紀錄：讀得到之後，完整的檔案不能又被當成沒傳完
+      for (int m = 0; m < 2; m++) {
+        Rig r(m ? "blind1" : "blind0", 5); CHECK(ready(r, false)); r.pause_tick(); std::string sf; OpResult res; CHECK(up(r, "b.gcode", false, &sf).ok); const std::string rec = r.fs + (m ? "/suspect.txt" : "/partial.txt");
+        r.reboot_esp([&] { std::ofstream(rec) << (m ? lower(sf) + "\nother001.gco\n" : sf); }); r.pause_tick(); CHECK(ready(r, false)); std::string body = "G1 X2 Y2 E1\n"; for (int i = 0; i < 6; i++) body += body;
+        CHECK(r.app->upload_begin("b.gcode", body.size(), -1, true).ok && r.app->upload_write(body.data(), body.size())); chmod(rec.c_str(), 0); { const OpResult x = r.app->upload_finish(false, &sf); CHECK(x.ok && has(x.msg, "還沒存進")); }
+        CHECK(!r.app->start_file(sf, 0).ok); chmod(rec.c_str(), 0644); r.app->files_json(true, res); CHECK(has(r.app->files_json(true, res), ("\"file\":\"" + sf).c_str())); clean(*r.app); CHECK(exists(r.sd + "/b.gcode"));
+        r.live = r.app.get(); CHECK(wait([&] { std::ifstream f(rec); std::stringstream x; x << f.rdbuf(); return x.str() == (m ? "other001.gco\n" : ""); }, 20000)); r.pause_tick(); const OpResult x = r.app->start_file(sf, 0); if (!x.ok) puts(x.msg.c_str()); CHECK(x.ok);
+      }
+    });
+    part([&] {      // 兩個人一起按暫停，先等不下去的把還沒送出的指令收回：另一個也要馬上知道沒有送出
+      Rig r("share", .02); CHECK(ready(r, true)); r.pause_tick(); std::string sf; CHECK(up(r, "a.gcode", true, &sf).ok); CHECK(wait([&] { return r.pr.state().job == Job::Printing; })); r.mar.quiet_pause = true; const uint32_t job = r.pr.state().job_id;
+      r.hold = true; CHECK(wait([&] { return r.held.load(); })); std::atomic<int> sent{0}; r.hook([&](const std::string &x) { if (has(x, "M25")) sent++; }); CmdStatus x, y; std::thread p([&] { x = r.pr.pause_print(300, job); }); usleep(100000); std::thread q([&] { y = r.pr.pause_print(5000, job); }); p.join(); q.join();
+      r.hold = false; CHECK(x == CmdStatus::NotSent && y == CmdStatus::NotSent); usleep(300000); r.hook(nullptr); CHECK(!sent && r.mar.printing());
+    });
+    part([&] {      // 第一次暫停的回答不見了，又按一次還在排隊時確認已經暫停：有人按了繼續之後，不能再被舊的暫停停住
+      Rig r("late", .02); CHECK(ready(r, true)); r.pause_tick(); std::string sf; CHECK(up(r, "a.gcode", true, &sf).ok); CHECK(wait([&] { return r.pr.state().job == Job::Printing && r.pr.state().pos; })); r.mar.quiet_pause = true; const uint32_t job = r.pr.state().job_id;
+      std::atomic<bool> lost{false}, stuck{false}, block{true}; std::atomic<int> sent{0};
+      r.hook([&](const std::string &x) { if (has(x, "M25")) { if (!sent++) { r.drop = true; lost = true; } } else if (has(x, "M7999") && lost && !stuck.exchange(true)) while (block) usleep(1000); });
+      CHECK(!r.app->pause(job).ok); CHECK(wait([&] { return stuck.load(); })); CHECK(r.app->pause(job).ok && r.pr.state().job == Job::Paused); r.mar.panel_cmd("M24"); CHECK(wait([&] { return r.pr.state().job == Job::Printing; })); block = false; usleep(1500000); r.hook(nullptr);
+      CHECK(sent == 1 && r.mar.printing() && r.pr.state().job == Job::Printing);
+    });
+    part([&] {      // 等暫停的時候列印換了一個：前一個等不下去時，只能收回自己的，下一個列印的暫停照樣要送出
+      Rig r("next", .02); CHECK(ready(r, false)); r.pause_tick(); std::string sf; CHECK(up(r, "a.gcode", true, &sf).ok); CHECK(wait([&] { return r.pr.state().job == Job::Printing; })); const uint32_t job = r.pr.state().job_id;
+      std::atomic<bool> in{false}, go{false}; r.hook([&](const std::string &x) { if (has(x, "M7999") && !in.exchange(true)) { r.hold = true; while (!go) usleep(1000); } });
+      std::thread f([&] { r.pr.refresh(); }); CHECK(wait([&] { return in.load(); })); CmdStatus x, y; std::thread p([&] { x = r.pr.pause_print(1500, job); }); usleep(100000); r.mar.panel_cmd("M524"); CHECK(r.mar.panel_start("a.gcode")); go = true; f.join();
+      CHECK(wait([&] { return r.held.load() && r.pr.state().job == Job::Printing && r.pr.state().job_id != job; }, 1200)); const uint32_t next = r.pr.state().job_id; std::thread q([&] { y = r.pr.pause_print(6000, next); }); p.join(); usleep(100000); r.hold = false; q.join(); r.hook(nullptr);
+      CHECK(next != job && x == CmdStatus::NotSent && y == CmdStatus::Ok && r.pr.state().job == Job::Paused);
+    });
+    part([&] {      // 卡片上檔案很多：還是能傳新的。用過的測試件不會出現在清單裡
+      Rig r("many", 20); CHECK(ready(r, true)); r.pause_tick(); put(r, "PFSHAPER.GCO", "G1 X1 Y1 E1\n"); OpResult res; CHECK(!has(r.app->files_json(true, res), "PFSHAPER")); for (int i = 0; i < 620; i++) put(r, fmtf("N%d.GCO", 10000 + i), "G1\n"); std::string sf; const OpResult x = up(r, "cube.gcode", false, &sf); if (!x.ok) puts(x.msg.c_str()); CHECK(x.ok);
+    });
+    for (auto &t : ts) t.join();
+  }
+  printf("%d checks, %d failed\n", checks.load(), fails.load());
   return fails != 0;
 }

@@ -1,267 +1,380 @@
 # PrintFerry
 
-用一塊便宜的 ESP32，讓 Marlin 3D 印表機可以從 WiFi 收檔、列印和遠端監控。
+English | [繁體中文](README.zh-TW.md)
 
-**PrintFerry 像渡船：把檔案渡到印表機自己的 SD 卡，之後由印表機自己讀卡列印。船開走了，列印照樣繼續。**
+Give a Marlin 3D printer WiFi uploads, printing and remote monitoring with a cheap ESP32.
 
-![列印頁：點床面上的零件就能單獨停止](docs/images/stop-part.png)
+**Like a ferry, PrintFerry carries the file across to the printer's own SD card. The printer then prints from that card by itself. When the ferry leaves, the print goes on.**
+
+![Print page: tap a part on the bed to stop only that one](docs/images/stop-part.png)
 
 > [!WARNING]
-> **目前是開發版。** 電腦上的模擬測試和編譯都通過，但**還沒有接過真正的印表機**。
-> 第一次使用請照[第一次實機測試](#第一次實機測試)逐步進行，人要在旁邊，手邊要能直接關電源。
+> **This is a development version.** It passes simulated tests on a computer and builds for every listed chip, but it **has not been connected to a real printer yet**.
+> Follow the [first hardware test](#first-hardware-test) step by step, stay next to the printer and keep the power switch within reach.
 
-## 目錄
-- [為什麼斷線不會停印](#為什麼斷線不會停印)
-- [兩種模式](#兩種模式)
-- [支援哪些板子](#支援哪些板子)
-- [接線](#接線)
-- [編譯與燒錄](#編譯與燒錄)
-- [第一次設定](#第一次設定)
-- [使用說明](#使用說明)
-- [第一次實機測試](#第一次實機測試)
-- [常見問題](#常見問題)
-- [限制與安全](#限制與安全)
-- [開發](#開發)
-- [授權](#授權)
+## Contents
+- [Why a lost connection doesn't stop the print](#why-a-lost-connection-doesnt-stop-the-print)
+- [Two modes](#two-modes)
+- [Supported boards](#supported-boards)
+- [Wiring](#wiring)
+- [Preparing Marlin](#preparing-marlin)
+- [Build and flash](#build-and-flash)
+- [First setup](#first-setup)
+- [Using it](#using-it)
+- [First hardware test](#first-hardware-test)
+- [Troubleshooting](#troubleshooting)
+- [Limits and safety](#limits-and-safety)
+- [Development](#development)
+- [Licence](#licence)
 
-## 為什麼斷線不會停印
+## Why a lost connection doesn't stop the print
 
-很多 WiFi 方案是邊印邊送 G-code，電腦或板子一斷線，列印就停了。PrintFerry 先把整個檔案存進卡片並核對，才叫印表機開始。
+Many WiFi solutions stream G-code while printing, so the print dies when the computer or board drops out. PrintFerry first stores the whole file on the card and checks it, and only then tells the printer to start.
 
 ```mermaid
 flowchart LR
   O[OrcaSlicer] -->|WiFi| F[ESP32<br>PrintFerry]
-  W[手機／電腦網頁] -->|WiFi| F
+  W[Phone or computer] -->|WiFi| F
   H[Home Assistant] <-->|MQTT| F
-  F -->|1. 寫入檔案並核對| S[(印表機的 SD 卡)]
-  F -->|2. 開始列印| P[Marlin 印表機]
-  S -->|3. 自己讀卡列印| P
+  F -->|1. Write and check the file| S[(Printer's SD card)]
+  F -->|2. Start the print| P[Marlin printer]
+  S -->|3. Read and print| P
 ```
 
-第 3 步完全不經過 ESP32。列印中 ESP32 當機、斷電或重開，印表機都會繼續印；ESP32 回來後會重新接上畫面。
-（傳檔途中斷線則是這次傳檔失敗，不會開始列印。）
+Step 3 does not involve the ESP32 at all. If it crashes, loses power or restarts, the printer keeps printing, and the web page picks the print up again when the board is back.
+(If the connection drops during an upload, that upload fails and nothing is printed.)
 
-## 兩種模式
+## Two modes
 
-PrintFerry 會自動判斷印表機的韌體，不用設定。
+PrintFerry detects the printer's firmware by itself. There is nothing to configure.
 
-| | 標準模式 | 強化模式 |
+| | Standard mode | Enhanced mode |
 |---|---|---|
-| 印表機韌體 | **一般的 Marlin**，要能讀 SD 卡 | 加上本專案[修改檔](firmware/)的 Marlin 2.1.3 |
-| 傳檔方式 | 經序列埠寫入，逐行核對 | SD 卡當成 USB 隨身碟直接寫入 |
-| 傳檔速度（估計，未實測） | 慢，約 3–6 KB/s；3 MB 約 10 分鐘 | 快很多，實際速度可在網頁測試 |
-| ESP32 斷線後繼續印 | ✅ | ✅ |
-| 從 OrcaSlicer 傳檔並列印 | ✅ | ✅ |
-| 溫度、進度、圖層、剩餘時間 | ✅ | ✅ |
-| 暫停、繼續、停止、緊急停止 | ✅ | ✅ |
-| 停止印壞的零件 | ✅ 韌體要開 `CANCEL_OBJECTS` | ✅ 並核對印表機真的有停 |
-| 預熱、移動、自動調平、PID | ✅ | ✅ |
-| 通知、Home Assistant | ✅ | ✅ |
-| 取代同名檔案時保留舊檔 | ❌ | ✅ 傳完才換掉 |
-| 引導換線、線材用完 | 用印表機螢幕 | ✅ 網頁一步一步提示 |
-| 噴頭高度、床面旋鈕引導校正 | 用印表機螢幕 | ✅ |
-| 從網頁接續斷電的列印 | 用印表機螢幕 | ✅ |
+| Printer firmware | **Regular Marlin** with SD card support | Marlin 2.1.3 with this project's [patch](firmware/) |
+| Upload method | Over serial, every line checked | SD card written directly as a USB drive |
+| Upload speed (estimate, not measured) | Slow, about 4–8 KB/s at 115200 baud; 3 MB in 6–12 min | Much faster; the web page can measure it |
+| Print survives an ESP32 disconnect | ✅ | ✅ |
+| Upload and print from OrcaSlicer | ✅ | ✅ |
+| Temperatures, progress, layers, time left | ✅ | ✅ |
+| Pause, resume, stop, emergency stop | ✅ | ✅ |
+| Stop single failed parts | ✅ needs `CANCEL_OBJECTS` | ✅ and confirms the printer really did it |
+| Preheat, move, auto levelling, PID | ✅ | ✅ |
+| Notifications, Home Assistant | ✅ | ✅ |
+| Calibration wizard (input shaping, linear advance) | ✅ if the firmware has them | ✅ |
+| Filament left on the spool | ✅ | ✅ |
+| Power off after printing | ❌ can't be done safely | ✅ |
+| Keeps the old file until a replacement is complete | ❌ | ✅ |
+| Guided filament change and runout | Printer's screen | ✅ step by step on the web page |
+| Guided nozzle height and bed knob levelling | Printer's screen | ✅ |
+| Resume after a power failure from the web page | Printer's screen | ✅ |
 
-### 標準模式對 Marlin 的要求
-以 Marlin 2.x 為主，1.1.x 沒有驗證過。
+### What standard mode needs from Marlin
+Made for Marlin 2.x. Version 1.1.x is untested. [Preparing Marlin](#preparing-marlin) shows how to check and change these options.
 
-| 設定 | 用途 |
+| Option | Purpose |
 |---|---|
-| `SDSUPPORT` | **必要**。卡片要插在印表機上 |
-| `EMERGENCY_PARSER` | 強烈建議。加熱或移動途中才能立刻緊急停止 |
-| `CANCEL_OBJECTS` | 停止單一零件 |
-| `AUTO_REPORT_TEMPERATURES`、`AUTO_REPORT_SD_STATUS` | 狀態更新比較順 |
-| `HOST_ACTION_COMMANDS` | 暫停狀態比較準 |
-| `M115_GEOMETRY_REPORT` | 自動取得床面大小；沒有就到網頁填 |
+| `SDSUPPORT` | **Required.** The card must be in the printer |
+| `EMERGENCY_PARSER` | Strongly recommended, so an emergency stop works during heating and moves |
+| `CANCEL_OBJECTS` | Stop single parts |
+| `INPUT_SHAPING_X`, `INPUT_SHAPING_Y`, `LIN_ADVANCE` | Calibration wizard |
+| `AUTO_REPORT_TEMPERATURES`, `AUTO_REPORT_SD_STATUS` | Smoother status updates |
+| `HOST_ACTION_COMMANDS` | More reliable pause status |
+| `M115_GEOMETRY_REPORT` | Detects the bed size; otherwise enter it on the web page |
 
-**不適用**：Klipper、RepRapFirmware、Bambu Lab，以及沒有 SD 卡的印表機。
+**Not supported:** Klipper, RepRapFirmware, Bambu Lab, and printers without an SD card.
 
-## 支援哪些板子
+## Supported boards
 
-不一定要 ESP32-S3，但**只有 S2 和 S3 能用 USB 線直接接印表機**，強化模式也需要它們。
+You don't have to use an ESP32-S3, but **only the S2 and S3 can connect to the printer with a USB cable**, and enhanced mode needs that.
 
-| 板子 | 編譯名稱 | 接印表機 | 可用模式 | 狀態 |
+| Board | Build name | Connection | Modes | Status |
 |---|---|---|---|---|
-| **ESP32-S3 N16R8**（推薦） | `n16r8` | USB 線 | 標準、強化 | 模擬測試、編譯通過 |
-| ESP32-S3，4 MB 以上 Flash | `s3` | USB 線 | 標準、強化 | 只確認能編譯 |
-| ESP32-S2，4 MB 以上 Flash | `s2` | USB 線 | 標準、強化 | 只確認能編譯 |
-| 一般 ESP32（WROOM、DevKit） | `esp32` | 焊／插 TX、RX、GND | 標準 | 只確認能編譯 |
-| ESP32-C3 | `c3` | 焊／插 TX、RX、GND | 標準 | 只確認能編譯 |
+| **ESP32-S3 N16R8** (recommended) | `n16r8` | USB cable | Standard, enhanced | Simulated tests, builds |
+| ESP32-S3 with 4 MB flash or more | `s3` | USB cable | Standard, enhanced | Builds only |
+| ESP32-S2 with 4 MB flash or more | `s2` | USB cable | Standard, enhanced | Builds only |
+| Classic ESP32 (WROOM, DevKit) | `esp32` | TX, RX, GND wires | Standard | Builds only |
+| ESP32-C3 | `c3` | TX, RX, GND wires | Standard | Builds only |
 
-ESP32-C6 還沒做，P4 本身沒有 WiFi，ESP8266 不支援。
+The ESP32-C6 is not done yet, the P4 has no WiFi of its own, and the ESP8266 is not supported.
 
-印表機的 USB 晶片支援 CH340／CH341、CP210x、FTDI，以及主機板內建的 USB（常見於 STM32 主機板）。
-重新連線時不會去動會讓印表機重開的訊號線（DTR／RTS），避免一插線就中斷列印。
+Supported USB chips on the printer: CH340/CH341, CP210x, FTDI, and native USB (common on STM32 boards).
+PrintFerry never touches DTR/RTS when it reconnects, because those lines can reset the printer in the middle of a print.
 
-## 接線
+## Wiring
 
-### USB（S2、S3）
+### USB (S2, S3)
 ```
-獨立 5V 電源（1A 以上）→ 開發板的 UART／COM 孔
-開發板的 USB／OTG 孔 → OTG 轉接頭 → USB 線 → 印表機的 USB 孔
+Separate 5V supply (1A or more) → the dev board's UART/COM port
+The dev board's USB/OTG port → OTG adapter → USB cable → the printer's USB port
 ```
-- 買有**兩個 USB 孔**的開發板最方便：一個供電，一個接印表機。
-- **不要讓兩邊的 5V 互相供電。** 開發板有「USB-OTG 5V」焊點的話，先不要焊。
-- 有些印表機的 USB 晶片要從 USB 線取得 5V。印表機開著卻完全偵測不到時，才需要查主機板電路，再決定要不要供電。
+- A dev board with **two USB ports** is the easiest: one for power, one for the printer.
+- **Don't let the two 5V supplies feed each other.** If your board has a "USB-OTG 5V" solder pad, leave it open at first.
+- Some printers power their USB chip from the cable. Only if the printer is on and not detected at all, check your mainboard's schematic before deciding to supply 5V.
 
-### TX／RX（一般 ESP32、C3）
-| 板子 | ESP32 TX → 印表機 RX | ESP32 RX ← 印表機 TX | GND |
+### TX/RX (classic ESP32, C3)
+| Board | ESP32 TX → printer RX | ESP32 RX ← printer TX | GND |
 |---|---|---|---|
-| ESP32 | GPIO 17 | GPIO 16 | 一定要相接 |
-| ESP32-C3 | GPIO 4 | GPIO 5 | 一定要相接 |
+| ESP32 | GPIO 17 | GPIO 16 | Must be connected |
+| ESP32-C3 | GPIO 4 | GPIO 5 | Must be connected |
 
-- 接在主機板上**有開啟 Marlin 序列埠**的 TX／RX（常標示 TFT、WIFI、BT 或 UART）。
-- 鮑率要和韌體一樣，預設 115200，可在網頁修改。
-- ⚠️ **ESP32 只能接 3.3V 訊號。** ATmega2560 等 5V 主機板的 TX 要先經過電平轉換，否則可能燒壞 ESP32。
-- 腳位可以用 `idf.py menuconfig` → PrintFerry 修改。
+- These boards only work with **regular Marlin**. With the enhanced firmware the printer hands its SD card over by USB, so uploads need an S2 or S3.
+- Use TX/RX pins of a serial port that is **enabled in Marlin** (often labelled TFT, WIFI, BT or UART).
+- The baud rate must match the firmware. The default is 115200 and can be changed on the web page.
+- ⚠️ **The ESP32 only accepts 3.3V signals.** On 5V mainboards such as the ATmega2560, the printer's TX needs a level shifter, or it may damage the ESP32.
+- Pins can be changed with `idf.py menuconfig` → PrintFerry.
 
-## 編譯與燒錄
+## Preparing Marlin
 
-需要 [ESP-IDF 5.5](https://docs.espressif.com/projects/esp-idf/en/v5.5.4/esp32s3/get-started/)（開發時用 5.5.4）。目前還沒有提供編譯好的檔案，要自己編譯。
+There are two ways, and most people should start with the first:
+
+- **Standard mode:** turn on a few options in your printer's own Marlin. If they are already on, you don't have to flash anything.
+- **Enhanced mode:** apply this project's patch to Marlin 2.1.3. See [Printer firmware for enhanced mode](firmware/README.md).
+
+### 1. Check what your printer already has
+Connect PrintFerry, open the Control page, send `M115` and look at the printer messages. The same works from any serial terminal.
+
+| Answer | Meaning |
+|---|---|
+| `Cap:SDCARD:1` and `Cap:SD_WRITE:1` | Uploads can work. Both are **required** |
+| `Cap:EMERGENCY_PARSER:1` | Emergency stop works during heating and moves |
+| `Cap:AUTOREPORT_TEMP:1`, `Cap:AUTOREPORT_SD_STATUS:1` | Smooth status updates |
+| `Cap:HOST_ACTION_COMMANDS:1` | Reliable pause status |
+| A line starting with `area:` | The bed size is detected |
+
+Older versions leave some of these lines out. For the calibration wizard, send `M593` and `M900`: an "Unknown command" answer means that the option is missing.
+
+If everything you want is there, skip to [Build and flash](#build-and-flash).
+
+### 2. Get the right source code
+- Use **the source code for your exact printer**, from its manufacturer, or the matching example in [MarlinFirmware/Configurations](https://github.com/MarlinFirmware/Configurations). Use the branch that has the same version as your Marlin.
+- Don't start from Marlin's default settings. The wrong pins, temperature sensor or motor directions are dangerous.
+- Keep a copy of the original firmware. Send `M503` and save the answer, which includes your steps, PID values and Z offset.
+
+### 3. Turn on the options
+In `Configuration.h` and `Configuration_adv.h`, find each option and remove the `//` in front of it. Don't add a second copy.
+
+```cpp
+// Configuration.h
+#define SDSUPPORT                    // required
+#define SERIAL_PORT 0                // the port PrintFerry is wired to, see below
+#define BAUDRATE 250000              // must match Settings → Printer in PrintFerry
+
+// Configuration_adv.h
+#define EMERGENCY_PARSER             // strongly recommended
+#define CANCEL_OBJECTS               // stop single parts
+#define AUTO_REPORT_TEMPERATURES
+#define AUTO_REPORT_SD_STATUS
+#define HOST_ACTION_COMMANDS
+#define M115_GEOMETRY_REPORT         // reports the bed size
+
+// Configuration_adv.h, only for the calibration wizard
+#define INPUT_SHAPING_X
+#define INPUT_SHAPING_Y
+#define SHAPING_FREQ_X 0.0           // 0 = off until you have calibrated
+#define SHAPING_FREQ_Y 0.0
+#define SHAPING_MIN_FREQ 20.0        // needed when the frequencies above are 0
+#define LIN_ADVANCE
+#define ADVANCE_K 0.0
+```
+
+- **Serial port:** PrintFerry on the printer's USB port uses the same port as your computer, so keep the value that already works. With TX/RX wires, enable the port with those pins, often as `SERIAL_PORT_2`.
+- **Card slot:** the card must be in a slot that Marlin itself reads. If the slot is on the display, check `SDCARD_CONNECTION`.
+- **Input shaping and linear advance** change how the printer moves. That is why the example starts with both off. Linear advance doesn't work well with every extruder driver; TMC2208 in StealthChop mode is a known problem.
+- **Not enough memory?** Leave out the calibration options first, then `CANCEL_OBJECTS`. Keep `SDSUPPORT` and `EMERGENCY_PARSER`.
+- Never turn off thermal protection (`THERMAL_PROTECTION_HOTENDS`, `THERMAL_PROTECTION_BED`) to save space.
+
+These options were test-built with unmodified Marlin 2.1.3 for its default board, an ATmega2560. That is a compile test, not a hardware test.
+
+### 4. Build and flash the printer
+Install [PlatformIO](https://platformio.org/), then build with the environment for your mainboard. It is listed next to the board's name in `Marlin/src/pins/pins.h`, after `env:`.
+```bash
+pio run -e mega2560        # replace with your board's environment
+```
+How to flash depends on the mainboard: many 32-bit boards take a `firmware.bin` from the SD card, 8-bit boards are usually flashed over USB. Follow your board's instructions.
+
+### 5. Afterwards
+1. Send `M502`, then `M500`, so old stored settings don't get mixed with the new firmware.
+2. Compare `M503` with the copy you saved, and enter your own steps, PID values and Z offset again. Save with `M500`.
+3. Send `M115` again and check the list from step 1.
+4. Before printing, check homing, motor directions and temperatures with your hand on the power switch, then do the [first hardware test](#first-hardware-test).
+
+## Build and flash
+
+You need [ESP-IDF 5.5](https://docs.espressif.com/projects/esp-idf/en/v5.5.4/esp32s3/get-started/) (developed with 5.5.4). There are no prebuilt files yet.
 
 ```bash
 . ~/esp/esp-idf/export.sh
-./build.sh n16r8        # 或 s3、s2、esp32、c3
+./build.sh n16r8        # or s3, s2, esp32, c3
 ```
 
-第一次用 USB 線接電腦燒錄 `full`，會清掉板子原本的內容：
+The first time, connect the board to a computer and flash the `full` file. This erases what was on the board:
 ```bash
-# --chip 依板子改成 esp32s3、esp32s2、esp32、esp32c3
+# --chip is esp32s3, esp32s2, esp32 or esp32c3
 python -m esptool --chip esp32s3 -b 460800 write_flash 0x0 release/printferry-n16r8-full.bin
 ```
-之後更新不用拆：網頁「設定 → 選擇更新檔」選 `release/printferry-n16r8-update.bin`。新版開不起來會自動退回舊版。
+Later updates need no cable: Settings → Choose update file → `release/printferry-n16r8-update.bin`. If the new version can't start, the old one comes back by itself.
 
-要用強化模式，另外看[印表機韌體說明](firmware/README.md)。
+For enhanced mode, also read the [printer firmware notes](firmware/README.md).
 
-## 第一次設定
+## First setup
 
-1. 手機連上 WiFi 熱點 `PrintFerry-XXXX`，會自動跳出設定頁；沒有就打開 `http://192.168.4.1`。
-2. 選家裡的 **2.4 GHz** WiFi，設一組管理密碼。這個熱點沒有密碼，請在自己家裡設定，完成後它會自動關閉。
-3. 手機連回家裡的 WiFi，打開 `http://printferry.local`。
-4. 到「設定 → 印表機」確認床面大小、溫度上限和鮑率。
-5. 在 OrcaSlicer 按印表機旁的 WiFi 圖示，類型選 `OctoPrint`，填入「設定」頁顯示的 IP 和 API 金鑰，按「測試」。
+1. Connect your phone to the WiFi hotspot `PrintFerry-XXXX`. The setup page opens by itself; if not, go to `http://192.168.4.1`.
+2. Choose your **2.4 GHz** WiFi and an admin password. The hotspot has no password, so do this at home. It switches off when you are done.
+3. Connect your phone to your home WiFi again and open `http://printferry.local`.
+4. The page follows your browser's language. You can choose English or Traditional Chinese under Settings → Language. Phone notifications and Home Assistant use the same setting.
+5. Check the bed size, temperature limits and baud rate under Settings → Printer.
+6. In OrcaSlicer, press the WiFi icon next to the printer, choose `OctoPrint` as the type, enter the IP and API key from the Settings page and press Test.
 
-其他能連 OctoPrint 的切片軟體（PrusaSlicer、Cura 外掛等）理論上也能用，但沒有測試過。
+Other slicers that can talk to OctoPrint (PrusaSlicer, Cura with its plugin) should work too, but are untested.
 
-忘記密碼：開機後按住 BOOT 鍵 8 秒，會清掉設定重來，不影響列印。
-WiFi 連不上超過 3 分鐘會重新開啟熱點，仍要管理密碼才能操作。
+Forgot the password? Hold the BOOT button for 8 seconds while the board is running. This clears its settings and does not affect a print.
+If the WiFi is unreachable for more than 3 minutes, the hotspot opens again. The admin password is still required.
 
-## 使用說明
+## Using it
 
-| 手機 | 深色 |
+| Phone | Dark mode |
 |---|---|
-| <img src="docs/images/phone.png" width="260" alt="手機列印頁"> | <img src="docs/images/dark.png" width="560" alt="深色列印頁"> |
+| <img src="docs/images/phone.png" width="260" alt="Print page on a phone"> | <img src="docs/images/dark.png" width="560" alt="Print page in dark mode"> |
 
-### 停止印壞的零件
-在床面圖上點壞掉的零件 →「停止零件」，其他零件繼續印。
-- 切片前先在 OrcaSlicer 的製程設定「其他」打開**「物件排除」**（Exclude objects）。只開「標註物件」不夠。
-- 檔案要從 OrcaSlicer 或 PrintFerry 網頁傳，才有零件圖。
-- Marlin 最多支援 32 個零件，第 33 個起不能單獨停止。
-- 標準模式下印表機不會回報哪些零件已停止，按下後請看一下是否真的跳過。
+### Stop a failed part
+Tap the failed part on the bed picture, then Stop parts. The rest keep printing.
+- Before slicing, turn on **Exclude objects** under Others in OrcaSlicer's process settings. Label objects alone is not enough.
+- Upload from OrcaSlicer or the PrintFerry page, otherwise there is no part picture.
+- Marlin supports up to 32 parts. The 33rd and later can't be stopped one by one.
+- In standard mode the printer doesn't report which parts are stopped, so check that it really skips them.
 
-### 手機通知
-印完、沒印完、線材用完、印表機停機時通知手機。預設關閉。
-1. 手機安裝免費的 [ntfy](https://ntfy.sh) App。
-2. 網頁「設定 → 手機通知」打勾並儲存，會產生一個猜不到的主題。
-3. 在 App 按「＋」訂閱那個主題，再按「傳一則測試通知」。
+### Calibration
+Auto levelling, PID, linear advance and input shaping are on the Calibrate page. They only work if the firmware includes them.
 
-通知會經過 ntfy.sh（也可以填自己的伺服器），內容包含檔名。知道主題的人就看得到，請不要公開。
+**Calibration wizard:** print a test piece, look for the best section and tap it to save it on the printer. The list is laid out like the printed piece, counted from the bottom.
+![Calibration wizard](docs/images/wizard.png)
+- The test tower (about 25 min, 10 g) finds the resonance frequencies to reduce ripples next to corners. The test lines (about 5 min) find the linear advance K value for bulging or thin corners.
+- The test prints change settings temporarily. They are put back when the print ends or is stopped, or after the board restarts. Nothing is saved unless you choose a section.
+- The bed must be at least 90 × 90 mm, with the origin at the front left. If the printer doesn't report its bed size, enter it under Settings → Printer first.
+- `PFSHAPER.GCO`, `PFADVANC.GCO` and `PFSDTEST.GCO` on the card are PrintFerry's own test files. They are deleted after use.
+
+Enhanced mode adds guided nozzle height and bed knob levelling:
+- **You must be next to the printer.** If the nozzle is about to hit the bed, press Emergency stop or cut the power.
+- It saves only when everything succeeded. If it fails, you leave, or somebody uses the printer's screen, the old settings stay.
+- After 13 minutes without action it ends by itself without moving the nozzle.
+
+### Filament left on the spool
+When you load a spool, enter its net weight under History → Filament. Usage is subtracted automatically, and you are warned when a print needs more than is left. This uses the slicer's estimate, not a scale.
+
+### Power off after printing
+**Enhanced mode only.** Regular Marlin can't guarantee that nobody starts a print on its screen just before the power is cut.
+
+If the printer is on a smart plug, enter the URL that turns it off under Settings → Power off after printing. Shelly, Tasmota and Home Assistant webhooks work.
+- It only happens after a **completed** print, once the nozzle is below 50° and nobody has used the printer for 5 minutes. It never happens after a stopped or failed print.
+- The page shows a countdown with a button to keep the power on.
+- **The URL must cut the power at once**, without a delay set in the plug. PrintFerry first checks that the plug is reachable. Then the printer itself checks that it is idle and cool, and halts in the same step, so no print can start before the power goes off.
+- The request is sent only once. If the plug doesn't cut the power, you get a message after 20 seconds. The printer stays halted and safe; turn it off and on again to use it.
+- The cooling fans lose power too, which is why it waits for the nozzle. Watch it the first time.
+
+### Phone notifications
+Get a message when a print finishes or fails, filament runs out or the printer halts. Off by default.
+1. Install the free [ntfy](https://ntfy.sh) app.
+2. Turn on Settings → Phone notifications and save. This creates a topic name that can't be guessed.
+3. Press + in the app, subscribe to that topic, then press Send a test.
+
+Messages go through ntfy.sh, or your own server, and include file names. Anyone who knows the topic can read them, so keep it private.
 
 ### Home Assistant
-先在 HA 安裝 Mosquitto broker 和 MQTT 整合，再到「設定 → Home Assistant」填位址和帳號。HA 會自動出現溫度、進度等感測器，以及暫停、繼續、停止按鈕。
+Install the Mosquitto broker and the MQTT integration in Home Assistant, then enter the address and account under Settings → Home Assistant. Sensors for temperatures and progress, and buttons for pause, resume and stop, appear by themselves.
 
-### 攝影機
-「設定 → 攝影機網址」可填 ESP32-CAM 或網路攝影機的 MJPEG／圖片網址。攝影機是另一個裝置，PrintFerry 只負責顯示。
+### Camera
+Settings → Camera URL accepts the MJPEG or image URL of an ESP32-CAM or network camera. The camera is a separate device; PrintFerry only shows its picture.
 
-### 校正
-自動調平、PID、線性擠出 K 值、共振補償都在「校正」頁，沒有編進韌體的功能不能用。
+### Filament change and power-loss resume (enhanced mode)
+- When you press Change filament or the filament runs out, the page guides you step by step. The nozzle cools down after 45 seconds, so press Heat the nozzle before inserting filament.
+- Power-loss resume is off by default. Before resuming, the printer checks the file's size, date and 32 places in its content, not the whole file, so don't change files on the card after a power failure.
+- You can ignore a file named `XLBOLD.BAK`. It is the old version of a file being replaced. After an interruption, the next upload sorts it out.
 
-強化模式另外有噴頭高度和床面旋鈕的引導校正：
-![噴頭高度引導校正](docs/images/calibrate-z.png)
-- **人一定要在印表機旁邊。** 看到快撞到床面，就按「緊急停止」或直接關電源。
-- 全部成功才存檔；失敗、中途離開或有人按印表機螢幕，都會保留原本的設定。
-- 13 分鐘沒動作會自動結束，而且不會移動噴頭。
+## First hardware test
 
-### 換線與斷電續印（強化模式）
-- 列印中按「換線」或線材用完時，網頁最上方會一步一步提示。噴頭放 45 秒會自動降溫，請先按「加熱噴頭」再插線。
-- 斷電續印預設關閉。續印前會核對檔案大小、修改時間和 32 個位置的內容，不是整個檔案，所以斷電後請不要改動卡片裡的檔案。
-- 看到 `XLBOLD.BAK` 時不用理它：那是取代同名檔案時的暫存舊檔。中途斷電的話，下次傳檔會自動救回來。
+Use an unimportant SD card, go in order and **stop at the first step that goes wrong**.
 
-## 第一次實機測試
+**Both modes**
+1. Connect without printing. The page shows temperatures, and Settings → Printer shows the right mode.
+2. Set the nozzle to 50° and the bed to 40°. Check that they heat up, then turn the heaters off.
+3. With the printer idle, unplug and replug the ESP32 three times. The printer must not restart.
+4. Upload a small file with Upload only. Put the card in a computer and check that the file is complete.
+5. Cut the ESP32's power during an upload. The printer must not start printing. After reconnecting, a new upload must work.
+6. **Print a small cube and unplug the ESP32 halfway.** The printer must keep printing, and the page must pick the print up again after you plug it back in.
+7. Try pause, resume, stop and emergency stop. Also press stop while paused and make sure it doesn't start printing again.
+8. Print three small cubes, stop one and check that the other two are fine.
 
-請用不重要的 SD 卡，依序進行，**任何一步不對就停**。
+**Enhanced mode only**
 
-**兩種模式都要做**
-1. 只接線、不列印：網頁看得到溫度，「設定 → 印表機」顯示正確的模式。
-2. 噴頭設 50°、熱床設 40°，確認會升溫，再關閉加熱。
-3. 印表機閒置時，拔插 ESP32 的線 3 次：印表機不能重開。
-4. 傳一個小檔案，選「只傳檔」。把卡片插到電腦，確認檔案能打開、內容完整。
-5. 傳到一半拔掉 ESP32 的電源：印表機不能開始列印。重新接上後再傳一次要成功。
-6. **印一個小方塊，印到一半拔掉 ESP32**：印表機要繼續印。插回去後，網頁要接得回來。
-7. 測試暫停、繼續、停止、緊急停止。暫停中再按一次停止，確認不會又開始印。
-8. 印 3 個小方塊並停止其中一個，確認另外兩個正常。
+9. Settings → SD card transfer test writes 4 MB and reads it back. **If the content differs, don't upload over WiFi.**
+10. During an upload, eject the SD card on the printer's screen. The upload must fail and leave no partial file.
+11. With the nozzle well above the bed, press Raise 0.05 a few times and check the direction before trying Lower.
+12. In the nozzle height calibration, go down 1 mm and stop. Check that the nozzle really moved down 1 mm before going on.
+13. Do one complete filament change.
+14. If you want power-loss resume, test it with a throwaway cube, and press stop once while it heats up.
 
-**強化模式再加做**
+**When you need them**
 
-9. 「設定 → SD 卡傳檔測試」：寫入 4 MB 再讀回核對。**內容不一樣就不要用 WiFi 傳檔。**
-10. 傳檔到一半，在印表機螢幕退出 SD 卡：傳檔要失敗，不能留下半個檔案。
-11. 噴頭離床面夠遠時按幾次「抬高 0.05」，確認方向正確，再試「降低」。
-12. 噴頭高度校正先降 1 mm 就停，確認噴頭真的下降 1 mm，再繼續。
-13. 完整走一次「換線」。
-14. 要用斷電續印的話，拿不要的小方塊測試，加熱途中按一次停止。
+15. Calibration wizard: start the test lines, stop halfway and check that the values under Printer settings are the same as before. Then print the whole test.
+16. Power off after printing: check the URL with Turn the plug off now. Then print something small and check that the power only goes off after it has cooled down. (Enhanced mode only.)
 
-## 常見問題
+## Troubleshooting
 
-**網頁一直說沒有連上印表機**
-確認接的是 USB／OTG 孔、不是供電用的孔；USB 線要能傳資料；鮑率和韌體一樣。TX／RX 接法的話，試著把兩條線對調。
+**The page keeps saying the printer isn't connected**
+Check that you used the USB/OTG port and not the power port, that the cable carries data, and that the baud rate matches. With TX/RX wires, try swapping the two.
 
-**標準模式傳檔好慢**
-這是序列埠的限制。可以把韌體和網頁的鮑率都改成 250000，或在切片軟體打開「圓弧擬合」（Arc fitting，韌體要支援 `ARC_SUPPORT`）讓檔案變小。要明顯變快就要用強化模式。
+**Uploads are slow in standard mode**
+That is the serial port's limit. Raise the baud rate to 250000 in both the firmware and the web page, or turn on Arc fitting in the slicer (the firmware needs `ARC_SUPPORT`) for smaller files. For a big difference you need enhanced mode.
 
-**檔案被拒絕，說含有不能用的指令**
-標準模式會拒絕含有 `M28`、`M29`、`M112`、`M524` 等指令的檔案，因為它們會在傳檔時就被印表機執行。請檢查切片軟體的起始／結束 G-code。
+**A file is refused because of a command that can't be used**
+Standard mode refuses files containing `M28`, `M29`, `M112`, `M524` and similar commands, because the printer would run them during the upload. Check the start and end G-code in your slicer.
 
-**可以同時接 OctoPrint 或電腦嗎？**
-不建議。兩邊同時下指令，狀態會互相干擾。
+**The page says a file is still open on the printer**
+The ESP32 restarted and can't tell whether a print is paused. Look at the printer. If a print is paused, resume or stop it on the printer's screen. If not, press Nothing is printing.
 
-## 限制與安全
+**The Files page says a file is unfinished or left over**
+In standard mode, PrintFerry doesn't delete files by itself, because regular Marlin would do so even if a print had just been started on its screen. Press Delete, or upload another file and the unfinished one is removed first. Until then, don't print that file from the printer's screen.
 
-- **不要在路由器把 PrintFerry 開放到外網。** 區網內是沒有加密的 HTTP。在外面要看，請用 VPN 或 Home Assistant。
-- WiFi 密碼以明文存在板子內部，板子送人前請先清除設定。
-- 遠端加熱有風險：請確認印表機韌體有開溫度失控保護，也不要在沒人在家時列印。
-- 緊急停止要靠連線才送得到。真正危險時，直接關電源最可靠。
-- 標準模式取代同名檔案時會先刪掉舊檔；傳檔失敗，舊檔也不在了。
-- 介面目前只有繁體中文。
+**Can I connect OctoPrint or a computer at the same time?**
+Not recommended. Two hosts sending commands confuse each other.
 
-## 開發
+## Limits and safety
 
-| 位置 | 內容 |
+- **Don't expose PrintFerry to the internet with a port forward.** It uses unencrypted HTTP on your local network. Use a VPN or Home Assistant from outside.
+- The WiFi password is stored in plain text on the board. Clear the settings before giving it away.
+- Remote heating is risky. Make sure thermal runaway protection is on in the printer's firmware, and don't print when nobody is home.
+- The emergency stop needs a working connection. In real danger, cut the power.
+- In standard mode, every line has Marlin's line number and 8-bit checksum. That catches nearly all transfer errors, but it can't prove that the file on the card is identical. If the line is noisy, PrintFerry doesn't start the print by itself. Check the cable and upload again.
+- In standard mode, the old file is deleted before a file with the same name is uploaded. If the upload fails, the old one is gone.
+
+## Development
+
+| Path | Content |
 |---|---|
-| `core/` | 主要邏輯，純 C++，可在電腦上測試 |
-| `main/` | ESP32 的 USB、UART、網路、MQTT |
-| `web/` | 網頁介面，沒有外部相依 |
-| `sim/` | 模擬印表機，包含一般 Marlin 和強化版 |
-| `tests/` | 核心測試和介面測試 |
-| `firmware/` | 強化模式的 Marlin 修改檔 |
-| `third_party/usb_host_msc` | Espressif 元件 1.3.1，只多了「卸載失敗要回報」 |
+| `core/` | Main logic in plain C++, testable on a computer |
+| `main/` | USB, UART, network and MQTT on the ESP32 |
+| `web/` | Web page without external dependencies; `en.js` is the English dictionary |
+| `sim/` | Simulated printer with regular and enhanced Marlin |
+| `tests/` | Core and web page tests |
+| `firmware/` | Marlin patch for enhanced mode |
+| `third_party/usb_host_msc` | Espressif component 1.3.1, changed only to report failed unmounts |
 
-設計原則和通訊約定寫在[開發計畫](docs/開發計畫.md)。程式裡的 `XLB` 是內部通訊代號。
+Source comments and the [design notes](docs/開發計畫.md) are in Chinese. `XLB` in the code is the internal name of the protocol.
 
 ```bash
-tests/run.sh 多個零件的.gcode    # 核心測試，需要 clang
-tests/ui.sh  多個零件的.gcode    # 介面測試，需要 Node 22 和 Playwright 的 Chromium（目前只支援 Apple 晶片的 Mac）
+tests/run.sh file-with-several-parts.gcode    # core tests, needs clang and Node
+node tests/en.mjs                             # finds untranslated text
+tests/ui.sh  file-with-several-parts.gcode    # web tests, needs Node 22 and Playwright's Chromium (Apple silicon Macs only for now)
 ```
-測試檔請自己切一個開了「物件排除」、有多個零件的 G-code。
+Slice your own test file with several parts and Exclude objects turned on.
 
-### 之後想做
-- [ ] 實機測試，並回報各種主機板的結果
-- [ ] 校正精靈：自動產生共振補償和線性擠出的測試件，選出最好的一段就完成設定
-- [ ] 列印佇列、線材用量管理
-- [ ] 攝影機縮時、印完自動關閉智慧插座
-- [ ] 英文介面
+### Ideas for later
+- [ ] Hardware tests and results for different mainboards
+- [ ] Print queue
+- [ ] Camera time-lapse
 
-## 授權
+## Licence
 
-- `firmware/` 是 [Marlin](https://github.com/MarlinFirmware/Marlin) 的衍生作品，採用 GPL-3.0。
-- `third_party/usb_host_msc` 來自 Espressif，採用 Apache-2.0；`sim/cJSON.*` 採用 MIT。
-- 其餘程式碼還沒選定授權，目前保留所有權利。
+- `firmware/` is derived from [Marlin](https://github.com/MarlinFirmware/Marlin) and licensed under GPL-3.0.
+- `third_party/usb_host_msc` comes from Espressif under Apache-2.0; `sim/cJSON.*` is MIT.
+- Everything else is licensed under GPL-3.0 too. See [LICENSE](LICENSE).

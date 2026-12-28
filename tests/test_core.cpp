@@ -41,7 +41,7 @@ int main(int argc, char **argv) {
     GcodeMeta q; CHECK(scan(n, q, 99) == n); CHECK(q.objects.size() == 40 && q.too_many && q.objects[31].cancellable && !q.objects[32].cancellable && q.objects[3].name == "p3"); }
   { GcodeMeta k; scan("M83\nM486 S0\nG1 X1 Y1 E1\nM486 S256\nG1 X9 Y9 E1\nM486 S99999999999\nG1 X9 Y9 E1\n", k, 7); CHECK(k.objects.size() == 1 && k.too_many && k.objects[0].hull.size() <= 2); }
   { std::string big(5000, 'x'); GcodeMeta k; const std::string g = "; cfg = " + big + "\nG1 X1 Y1 E1\nno newline"; CHECK(scan(g, k, 100) == g); }
-  { int left = 1; GcodeScanner s([&](const char *, size_t) { return left-- > 0; }); std::string g(20000, '\n'); CHECK(!s.write(g.data(), g.size())); }
+  { int left = 1; GcodeScanner s([&](const char *, size_t) { return left-- > 0; }); std::string g(20000, '\n'); CHECK(s.write(g.data(), g.size()) && !s.write(g.data(), g.size()) && !s.write(g.data(), 1)); }
   { GcodeMeta k; scan("M82\nG92 E0\nG1 X10 Y0 E1\nG2 X-10 Y0 I-10 J0 E2\nG1 X0 Y0 E1.5\n", k, 9); CHECK(fabs(k.min_y + 10) < 0.01); }
 
   CHECK(safe_gcode_name("../../firmware.bin") == ""); CHECK(safe_gcode_name("a/b\\皮卡丘:1.GCODE") == "皮卡丘_1.gcode");

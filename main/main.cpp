@@ -56,7 +56,7 @@ extern "C" void app_main() {
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(100));
     net_tick();
-    if (s_plat.link_dirty.exchange(false)) link_baud(s_app->settings().baud);
+    if (s_plat.link_dirty) { s_plat.link_busy = true; s_plat.link_dirty = false; link_baud(s_app->settings().baud); s_plat.link_busy = false; }
     // 檔案系統、USB、網頁與各工作都建立成功，而且 30 秒後兩個主要工作都還在進展，才確認新版可用。
     // SD 卡或印表機反應慢時一輪可能要十幾秒，所以給到 150 秒；真的卡住才退回舊版。印表機沒開機不列入條件。
     if (checking && ++up >= 300) {
@@ -68,7 +68,7 @@ extern "C" void app_main() {
     held = gpio_get_level((gpio_num_t)CONFIG_FERRY_RESET_PIN) ? 0 : held + 1;
     if (held >= 80 && (checking || s_app->maint_begin(why, true))) {      // 按住 BOOT 8 秒：清除設定（不影響印表機與列印）。正在傳檔就等它結束
       ESP_LOGW("main", "清除設定");
-      s_app->flush_now();
+      if (!s_app->flush_now()) ESP_LOGE("main", "有些列印紀錄沒有存成功");
       ::unlink("/fs/settings.json");
       esp_restart();
     }

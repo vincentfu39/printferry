@@ -16,6 +16,7 @@ struct UsbSd : SdPort {                          // 強化版韌體：把印表�
 using LinkSd = UsbSd;
 #else
 struct NoSd : SdPort {                           // UART 只能逐行傳檔
+  bool usable() const override { return false; }
   bool mount(std::string &err) override { err = "這塊板子用 UART 連接，不能直接存取卡片"; return false; }
   bool unmount() override { return true; }
   std::string path() override { return "/sd"; }

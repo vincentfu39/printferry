@@ -12,15 +12,16 @@ using namespace xlb;
 
 std::string SimMarlin::sfn_of(const std::string &name) {
   auto it = sfn_map_.find(name); if (it != sfn_map_.end()) return it->second;
+  { const size_t d = name.rfind('.'); bool same = d != std::string::npos && d && d <= 8 && name.size() - d <= 4; for (size_t i = 0; same && i < name.size(); i++) if (i != d && !isupper((unsigned char)name[i]) && !isdigit((unsigned char)name[i])) same = false; if (same) return sfn_map_[name] = name; }      // 本來就是 8.3 格式
   std::string s; for (unsigned char c : name.substr(0, name.rfind('.'))) if (isalnum(c) || c == '-' || c == '_') s += toupper(c);
   if (s.empty()) s = "_";
   std::string base = s.substr(0, 6), r; int n = 1;
   do r = base + "~" + std::to_string(n++) + ".GCO"; while (std::any_of(sfn_map_.begin(), sfn_map_.end(), [&](auto &x) { return x.second == r; }));
   return sfn_map_[name] = r;
 }
-std::string SimMarlin::temps() { return fmtf(" T:%.2f /%.2f B:%.2f /%.2f @:0 B@:0", n_, ns_, b_, bs_); }
+std::string SimMarlin::temps() { std::string s = fmtf(" T:%.2f /%.2f B:%.2f /%.2f @:0 B@:0", n_, ns_, b_, bs_); if (bad_temp) s[3] = '?'; return s; }
 void SimMarlin::reset_board() { std::lock_guard<std::mutex> l(m_); killed = sdprinting = open_ = false; parked_ = 0; ran_out_ = home_ok_ = false; runout_en_ = true; cal_ = Cal(); set_ = eeprom_; q_.clear(); mounted_ = true; owner_ = 1; boot_ += 7; job_ = 0; prompt_ = 0; wrap_ = 0; homed_ = trusted_ = recover_ = false; last_step_ = 0; temp_iv_ = sd_iv_ = 0; ns_ = bs_ = 0; canceled = 0; buf_.clear(); saving_ = std_paused_ = false; last_n_ = 0; say("start"); }
-void SimMarlin::abort_print() { if (parked_ == 20 || !job_active()) return; if (recover_) { end_recovery(); ok(); ns_ = bs_ = 0; q_.clear(); return; } const bool o = parked_ && own_ok_; if (o) ok(); parked_ = 0; resume_ = false; std_paused_ = sdprinting = open_ = false; ns_ = bs_ = 0; q_.clear(); }
+void SimMarlin::abort_print() { if (parked_ == 20 || !(job_active() || std_paused_)) return; if (recover_) { end_recovery(); ok(); ns_ = bs_ = 0; q_.clear(); return; } const bool o = parked_ && own_ok_; if (o) ok(); parked_ = 0; resume_ = false; std_paused_ = sdprinting = open_ = false; ns_ = bs_ = 0; q_.clear(); }
 
 void SimMarlin::input(const char *d, size_t n) {
   std::lock_guard<std::mutex> l(m_);
@@ -43,9 +44,11 @@ bool SimMarlin::serial_line(std::string &l) {
   auto again = [&](const char *w) { say(fmtf("Error:%s, Last Line: %u", w, (unsigned)last_n_)); say(fmtf("Resend: %u", (unsigned)last_n_ + 1)); say("ok"); return false; };
   const bool m29 = l.find("M29") != std::string::npos;
   if (l[0] == 'N' && l.size() > 1 && isdigit((unsigned char)l[1])) {
+    if (noise && ++noise_n_ % noise == 0) garble = 1;            // 每收到幾行就壞一行，不受電腦快慢影響
     if (garble > 0) { garble--; l[l.size() / 2] ^= 1; }
     const size_t st = l.rfind('*'), sp = l.find(' '); if (st == std::string::npos || sp == std::string::npos) return again("No Checksum with line number");
     const uint32_t n = strtoul(l.c_str() + 1, nullptr, 10); uint8_t cs = 0; for (size_t i = 0; i < st; i++) cs ^= (uint8_t)l[i];
+    if ((n == last_n_ || n + 1 == last_n_) && l.find("M110") == std::string::npos) return false;      // 重複的行：真正的 Marlin 一聲不吭
     if (n != last_n_ + 1 && l.find("M110") == std::string::npos) return again("Line Number is not Last Line Number+1");
     if (cs != atoi(l.c_str() + st + 1)) return again("checksum mismatch");
     last_n_ = n; l = l.substr(sp + 1, st - sp - 1);
@@ -53,7 +56,7 @@ bool SimMarlin::serial_line(std::string &l) {
   else if (saving_ && !m29) return again("No Checksum with line number");
   auto fin = [&] { if (lose_ok > 0) lose_ok--; else say("ok"); return false; };
   if (starts_with(l, "M110")) return fin();
-  if (starts_with(l, "M28 ")) { if (!mounted_ || job_active()) { say("open failed, File: " + l.substr(4) + "."); return fin(); } saving_ = true; save_name_ = l.substr(4); save_data_.clear(); std::ofstream(dir_ + "/" + save_name_); sfn_map_[save_name_] = save_name_; say("echo:Now fresh file: " + save_name_); say("Writing to file: " + save_name_); return fin(); }
+  if (starts_with(l, "M28 ")) { if (!mounted_ || job_active()) { say("open failed, File: " + l.substr(4) + "."); return fin(); } saving_ = true; save_name_ = l.substr(l[4] == '/' ? 5 : 4); save_data_.clear(); std::ofstream(dir_ + "/" + save_name_); sfn_map_[save_name_] = save_name_; say("echo:Now fresh file: " + save_name_); say("Writing to file: " + save_name_); return fin(); }
   if (saving_) {
     if (m29) { saving_ = false; if (cut_size > 0 && save_data_.size() > 10) { cut_size--; save_data_.resize(save_data_.size() - 7); } std::ofstream(dir_ + "/" + save_name_, std::ios::binary) << save_data_; say("Done saving file."); }
     else save_data_ += l + "\r\n";
@@ -85,7 +88,7 @@ static bool has_tail(const std::string &s, const char *t) { const size_t n = str
 void SimMarlin::check_command(const std::string &c) {
   if (!cal_.on) return;
   const int code = atoi(c.c_str() + 1);
-  if (c[0] == 'M' && ((code >= 7993 && code <= 7999) || code == 27 || code == 31 || (code >= 104 && code <= 107) || code == 114 || code == 115 || code == 117 || code == 140 || code == 155 || code == 220 || code == 221 || code == 503 || code == 876)) return;
+  if (c[0] == 'M' && ((code >= 7992 && code <= 7999) || code == 27 || code == 31 || (code >= 104 && code <= 107) || code == 114 || code == 115 || code == 117 || code == 140 || code == 155 || code == 220 || code == 221 || code == 503 || code == 876)) return;
   cal_end();
 }
 void SimMarlin::calibrate(const std::string &a) {
@@ -125,18 +128,29 @@ void SimMarlin::calibrate(const std::string &a) {
   no("empty");
 }
 
+void SimMarlin::tune(const std::string &c) {
+  auto num = [&](char k, const char *to) { const size_t p = c.find(k, 1); if (p != std::string::npos) set_[to] = atof(c.c_str() + p + 1); };
+  switch (atoi(c.c_str() + 1)) {
+    case 900: num('K', "k"); num('L', "L"); break;
+    case 201: num('X', "ax"); num('Y', "ay"); break;
+    case 204: num('P', "ap"); num('T', "at"); break;
+    case 593: { const bool x = c.find('X') != std::string::npos, y = c.find('Y') != std::string::npos; if (x || !y) { num('F', "fx"); num('D', "dx"); } if (y || !x) { num('F', "fy"); num('D', "dy"); } }
+  }
+}
 void SimMarlin::exec(const std::string &c) {
   if (!wrap_ && !starts_with(c, "M7999") && !has_tail(c, " M105") && !has_tail(c, " M27")) trace_.push_back(c);
   const int code = atoi(c.c_str() + 1); const char L = c[0];
   auto num = [&](char k, double d) { const size_t p = c.find(k, 1); return p == std::string::npos ? d : atof(c.c_str() + p + 1); };
   const char *why = busy_reason();
   const size_t R = c.find(" R"); uint32_t id = 0; std::string rest;          // 主機指令：R<編號> 之後的部分
-  if (L == 'M' && code >= 7993 && code <= 7998 && R == 5) { char *e; id = strtoul(c.c_str() + 7, &e, 10); while (*e == ' ') e++; rest = e; }
+  if (L == 'M' && code >= 7992 && code <= 7998 && R == 5) { char *e; id = strtoul(c.c_str() + 7, &e, 10); while (*e == ' ') e++; rest = e; }
   auto no = [&](const char *w) { say(fmtf("XLB refused r=%u ", (unsigned)id) + w); say("ok"); };
   auto run = [&] { say(fmtf("XLB run r=%u", (unsigned)id)); wrap_ = id; };
-  if (old_fw && (c[0] == 0x18 || (L == 'M' && code >= 7993 && code <= 7999))) { say("echo:Unknown command: \"" + c + "\""); say("ok"); return; }
+  if (old_fw && (c[0] == 0x18 || (L == 'M' && code >= 7992 && code <= 7999))) { say("echo:Unknown command: \"" + c + "\""); say("ok"); return; }
   if (L == 'M') switch (code) {
     case 7999: seed((uint32_t)strtoul(c.c_str() + 7, nullptr, 10)); say(fmtf("XLB t=%u v=2 st=%s job=%u mask=%u homed=%d sd=%d mnt=%d plr=%d lev=%d cal=%d z=%.3f", (unsigned)strtoul(c.c_str() + 7, nullptr, 10), recover_ ? "recover" : sdprinting ? done_ ? "tail" : "print" : "idle", (unsigned)job_, (unsigned)canceled, trusted_, owner_, mounted_, plr_data_ && !job_active(), (int)set_["lev"], cal_.on ? cal_.gen : 0, set_["Z"])); break;
+    case 7992: if (no_off) { say("echo:Unknown command: \"" + c + "\""); say("ok"); return; } if (panel_race) { panel_race = false; for (auto &x : sfn_map_) if (load(x.first)) { start(); break; } why = busy_reason(); } if (!why && serial_job) why = "job"; if (why) return no(why); if (n_ >= 50 || ns_ > 0 || bs_ > 0) return no("hot");
+      run(); ok(); if (!no_kill) { killed = true; open_ = false; say("Error:Printer halted. kill() called!"); } return;
     case 7993: run(); check_command(rest); return exec(rest);
     case 7998: if (why) return no(why); run(); return exec(rest);
     case 7997: { char *e; const uint32_t j = rest[0] == 'J' ? strtoul(rest.c_str() + 1, &e, 10) : 0; if (!job_active() || recover_ || !j || j != job_) return no("job"); while (*e == ' ') e++; rest = e; run(); return exec(rest); }
@@ -152,11 +166,13 @@ void SimMarlin::exec(const std::string &c) {
     case 21: { const bool H = c.find('H') != std::string::npos; if (job_active()) { say("Error:SD busy: job active"); break; } if (owner_ == 2 && !H) { say("Error:SD busy: in use by USB host"); break; } if (H && refuse_m21h > 0) { refuse_m21h--; say("echo:No SD card"); break; } if (H && mounted_) break; mounted_ = true; owner_ = 1; say("echo:SD card ok"); break; }
     case 22: if (job_active()) { m22_while_open++; say("Error:SD busy: job active"); break; } if (plr_data_) { say("Error:SD busy: recovery pending"); break; } if (!mounted_) break; open_ = false; mounted_ = false; owner_ = c.find('H') != std::string::npos ? 2 : 0; say("echo:SD card released"); break;
     case 23: { std::string n = trim(c.substr(3)); if (!n.empty() && n[0] == '/') n.erase(0, 1); std::string real; for (auto &x : sfn_map_) if (lower(x.second) == lower(n)) real = x.first;
-      if (load(real)) { say(fmtf("File opened: %s Size: %zu", n.c_str(), data_.size())); say("File selected"); } else say("open failed, File: " + n + "."); break; }
+      open_ = false; if (load(real)) { say(fmtf("File opened: %s Size: %zu", n.c_str(), data_.size())); say("File selected"); } else say("open failed, File: " + n + "."); break; }
     case 24: std_paused_ = false; if (open_) start(); break;
     case 25: if (old_fw && !std_park) { if (sdprinting) { sdprinting = false; std_paused_ = true; } break; }
       if (sdprinting) { park(); own_ok_ = true; return; } break;
-    case 27: if (c.find('C') != std::string::npos) { if (open_) say("XLB file=/" + folder + sfn_); say("Current file: " + (open_ ? sfn_ + " " + file_ : "(no file)")); break; }
+    case 211: say("echo:; Software endstops:"); say("echo:  M211 S1 ; ON"); say(fmtf("echo:  Min:  X%.2f Y%.2f Z0.00", origin, origin)); say(fmtf("  Max:  X%.2f Y%.2f Z250.00", origin + 235, origin + 222)); break;
+    case 501: { const double z = set_["Z"]; set_ = eeprom_; set_["Z"] = z; say("echo:Hardcoded Default Settings Loaded"); break; }
+    case 27: if (m27c && c.find('C') != std::string::npos) { if (open_) say("XLB file=/" + folder + sfn_); say("Current file: " + (open_ ? sfn_ + " " + file_ : "(no file)")); break; }
       if (c.find('S') != std::string::npos) { sd_iv_ = num('S', 0) * 1000; break; }
       say(old_fw ? !(sdprinting || parked_ || (std_paused_ && !quiet_pause)) ? "Not SD printing" : fmtf("SD printing byte %u/%zu", pos_, data_.size()) : open_ ? fmtf("SD printing byte %u/%zu", pos_, data_.size()) : "Not SD printing"); break;
     case 30: { if (job_active()) { say("Error:busy"); break; } open_ = false; std::string f = trim(c.substr(3)); if (!f.empty() && f[0] == '/') f.erase(0, 1); bool ok = false; for (auto &x : sfn_map_) if (x.second == f) ok = !unlink((dir_ + "/" + x.first).c_str()); say(ok ? "File deleted:" + f : "Deletion failed, File: " + f + "."); break; }
@@ -169,9 +185,10 @@ void SimMarlin::exec(const std::string &c) {
     case 500: if (store_fail) { say("Error:Settings not stored"); break; } eeprom_ = set_; say("echo:Settings Stored (612 bytes; crc 1234)"); break;
     case 84: if (c.find('S') != std::string::npos) set_["timeout"] = num('S', 0); else trusted_ = false; break;
     case 851: if (c.find('Z') == std::string::npos) say(fmtf("  M851 X12.00 Y-30.00 Z%.2f ; (mm)", set_["z"])); else set_["z"] = num('Z', 0); break;
-    case 900: if (c.find('S') != std::string::npos) { slot_ = num('S', 0); break; } if (c == "M900") say(slot_ ? fmtf("Advance S1 K%.3f(S0 K%.3f)", set_["L"], set_["k"]) : fmtf("Advance S0 K%.3f(S1 K%.3f)", set_["k"], set_["L"])); else if (c.find('K') != std::string::npos) set_["k"] = num('K', 0); else set_["L"] = num('L', 0); break;
-    case 593: if (c.find('X') == std::string::npos && c.find('Y') == std::string::npos) { say(fmtf("  M593 X F%.2f D%.2f", set_["fx"], set_["dx"])); say(fmtf("  M593 Y F%.2f D%.2f", set_["fy"], set_["dy"])); break; }
-      { const std::string a = c.find('X') != std::string::npos ? "x" : "y"; if (c.find('F') != std::string::npos) set_["f" + a] = num('F', 0); if (c.find('D') != std::string::npos) set_["d" + a] = num('D', 0); } break;
+    case 900: if (no_tune) { say("echo:Unknown command: \"M900\""); break; } if (c.find('S') != std::string::npos) { slot_ = num('S', 0); break; } if (c == "M900") say(slot_ ? fmtf("Advance S1 K%.3f(S0 K%.3f)", set_["L"], set_["k"]) : fmtf("Advance S0 K%.3f(S1 K%.3f)", set_["k"], set_["L"])); else tune(c); break;
+    case 593: if (no_tune) { say("echo:Unknown command: \"M593\""); break; } if (c == "M593") { say(fmtf("  M593 X F%.2f D%.2f", set_["fx"], set_["dx"])); say(fmtf("  M593 Y F%.2f D%.2f", set_["fy"], set_["dy"])); break; } tune(c); break;
+    case 201: if (c == "M201") say(fmtf("  M201 X%.2f Y%.2f Z100.00 E5000.00", set_["ax"], set_["ay"])); else tune(c); break;
+    case 204: if (c == "M204") say(fmtf("  M204 P%.2f R3000.00 T%.2f", set_["ap"], set_["at"])); else tune(c); break;
     case 412: if (c.find('S') == std::string::npos) say(std::string("echo:Filament runout ") + (runout_en_ ? "ON" : "OFF") + " ; Host handling OFF"); else runout_en_ = num('S', 0); break;
     case 413: if (c.find('S') == std::string::npos) say(fmtf("  M413 S%d ; %s", (int)set_["plr"], set_["plr"] ? "ON" : "OFF")); else set_["plr"] = num('S', 0); break;
     case 1000: if (!plr_data_) break; if (c.find('S') != std::string::npos) { say("echo:Power-loss recovery: M1000 to resume, M1000 C to cancel."); break; } if (plr_changed && c.find('C') == std::string::npos) { say("Error:Recovery file missing or changed"); break; } plr_data_ = false; if (c.find('C') == std::string::npos) { plr_lev_ = set_["lev"]; set_["lev"] = 0; last_plr_ = t_; set_["plr_resumed"] = 1; recover_ = true; new_job(); park_t_ = t_; say(fmtf("XLB plr=resume job=%u", (unsigned)job_)); return; } else say(fmtf("XLB plr=cancel job=%u", (unsigned)job_)); break;
@@ -179,7 +196,7 @@ void SimMarlin::exec(const std::string &c) {
     case 140: case 190: bs_ = num('S', 0); break;
     case 108: break;
     case 105: say("ok" + temps()); if (!wrap_) return; break;
-    case 115: say("FIRMWARE_NAME:Marlin 2.1.3 (Dec 27 2026 07:14:00) SOURCE_CODE_URL:github.com/MarlinFirmware/Marlin PROTOCOL_VERSION:1.0"); say("Cap:AUTOREPORT_SD_STATUS:1"); say(fmtf("Cap:EMERGENCY_PARSER:%d", (int)ep)); say(old_fw ? "area:{full:{min:{x:0.0000,y:0.0000,z:0.0000},max:{x:235.0000,y:222.0000,z:250.0000}},work:{min:{x:0.0000,y:0.0000,z:0.0000},max:{x:220.0000,y:210.0000,z:250.0000}}}" : "area:{full:{min:{x:0.0000,y:0.0000,z:0.0000},max:{x:125.0000,y:125.0000,z:165.0000}}}"); break;
+    case 115: say("FIRMWARE_NAME:Marlin 2.1.3 (Dec 27 2026 07:14:00) SOURCE_CODE_URL:github.com/MarlinFirmware/Marlin PROTOCOL_VERSION:1.0"); say("Cap:AUTOREPORT_SD_STATUS:1"); say(fmtf("Cap:EMERGENCY_PARSER:%d", (int)ep)); if (no_area) break; say(old_fw ? "area:{full:{min:{x:0.0000,y:0.0000,z:0.0000},max:{x:235.0000,y:222.0000,z:250.0000}},work:{min:{x:0.0000,y:0.0000,z:0.0000},max:{x:220.0000,y:210.0000,z:250.0000}}}" : "area:{full:{min:{x:0.0000,y:0.0000,z:0.0000},max:{x:125.0000,y:125.0000,z:165.0000}}}"); break;
     case 155: temp_iv_ = num('S', 0) * 1000; break;
     case 220: if (c.find('S') == std::string::npos) say(fmtf("FR:%d%%", feed_)); else feed_ = num('S', 100); break;
     case 221: if (c.find('S') == std::string::npos) say(fmtf("echo:E0 Flow: %d%%", flow_)); else flow_ = num('S', 100); break;
@@ -243,6 +260,7 @@ void SimMarlin::step(unsigned ms) {
       if (ch != '\n') { curline_ += ch; continue; }
       if (curline_ == "M600") { curline_.clear(); change(false, true); break; }                 // 寫在檔案裡的換線
       if (starts_with(curline_.c_str(), "M486 S")) active_ = atoi(curline_.c_str() + 6);
+      else if (starts_with(curline_.c_str(), "M593") || starts_with(curline_.c_str(), "M900") || starts_with(curline_.c_str(), "M201") || starts_with(curline_.c_str(), "M204")) tune(curline_);
       else if (starts_with(curline_.c_str(), "M104") || starts_with(curline_.c_str(), "M109")) ns_ = atof(curline_.c_str() + 6);
       else if (starts_with(curline_.c_str(), "M140") || starts_with(curline_.c_str(), "M190")) bs_ = atof(curline_.c_str() + 6);
       else if (starts_with(curline_.c_str(), "G1 X") && curline_.find('E') != std::string::npos && !(active_ >= 0 && active_ < 32 && (canceled >> active_ & 1))) extruded[active_]++;

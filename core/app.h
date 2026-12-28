@@ -2,6 +2,7 @@
 #pragma once
 #include <atomic>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -23,6 +24,8 @@ struct Settings {
   bool mqtt_on = false; std::string mqtt_host, mqtt_user, mqtt_pass; int mqtt_port = 1883;
   std::string camera;
   bool ntfy_on = false; std::string ntfy_server = "https://ntfy.sh", ntfy_topic;      // 手機通知
+  bool off_on = false; std::string off_url;  // 印完、降溫後開這個網址，把智慧插座關掉
+  std::string lang = "zh";                   // 通知與 Home Assistant 用的語言：zh 或 en
   bool configured() const { return !pw_hash.empty(); }
 };
 
@@ -65,11 +68,11 @@ public:
   OpResult object(int idx, bool cancel, uint32_t job);
   OpResult console(const std::string &line, uint32_t job = 0);
   OpResult control(const std::string &op, const cJSON *body);
-  bool idle_ready(std::string &why) const;
+  bool idle_ready(std::string &why) const;   // 可以開始新的動作
   std::string tune_json(OpResult &r);        // 向印表機讀取可調參數
 
   // 傳檔：begin → write… → finish 或 abort。整段期間獨占印表機。
-  OpResult upload_begin(const std::string &name, int64_t expected, int64_t need = -1);      // need：實際會占用的空間，沒給就等於 expected
+  OpResult upload_begin(const std::string &name, int64_t expected, int64_t need = -1, bool own = false);      // need：實際會占用的空間，沒給就等於 expected
   bool upload_write(const char *d, size_t n);
   OpResult upload_finish(bool print, std::string *sfn = nullptr);
   void upload_abort();
@@ -86,8 +89,15 @@ public:
   std::string last_result();                 // 例如「完成」或停止的原因
   // 現在需要人處理的事，沒有就是空字串。push：值得傳到手機
   std::string attention(const PState &s, bool &push) const;
+  bool turn_begin(std::string &why) { return flow_wait(why); }      // 佔住流程，和傳檔、校正錯開
+  void turn_end() { flow_.unlock(); }
+  bool off_waiting() const { return off_hold_; }
   void notify_tick();                        // 專用工作每秒呼叫一次，會等網路
   OpResult notify_test();
+  uint32_t off_wait_ms = 300000;             // 降溫後再等多久才關插座
+  uint32_t off_gone_ms = 20000;              // 要求關閉之後，等多久還沒斷電就要人處理
+  std::string reason(const std::string &why) const;      // 照設定的語言說明沒印完的原因
+  bool en() const { std::lock_guard<std::mutex> l(m_); return cfg_.lang == "en"; }
   std::shared_ptr<GcodeMeta> meta_for(const std::string &sfn, uint32_t size);
   JobInfo job() const;
   int job_layer(const JobInfo &j, const PState &s) const;
@@ -110,7 +120,7 @@ private:
     std::atomic<uint32_t> received{0}; int64_t expected = 0;      // name、expected 給畫面看，要持有 m_
     uint64_t t0 = 0;
     bool mounted = false, released = false, swap_ok = false;    // released：已要求印表機放開 SD 卡
-    bool serial = false; std::string sfn;      // 標準模式：經序列埠寫檔，sfn 是卡片上的短檔名
+    bool serial = false, unsaved = false; std::string sfn;      // 標準模式：經序列埠寫檔，sfn 是卡片上的短檔名
     bool made = false;                          // 卡片上有我們的暫存檔，收尾時要刪掉
   } up_;
 
@@ -122,10 +132,33 @@ private:
   OpResult tune_set(const cJSON *b);
   OpResult save_settings_on_printer();
   OpResult sd_test();
+  // 校正精靈：印一個每段參數不同的測試件，讓人選最好的一段。測試會改到印表機的參數，所以先把還原的指令存進板子，
+  // 停止、斷線、重開之後都會還原；還原完成前不會開始別的列印
+  struct Wiz { int kind = -1; enum { None, Print, Choose } st = None; bool dirty = false; int result = 0; uint32_t job = 0; uint64_t at = 0; uint32_t id = 0; std::vector<float> vals, old; std::vector<std::string> cmds; } wiz_;      // 由 m_ 保護。result：0 還不知道 1 印完 2 沒印完
+  std::atomic<bool> wiz_own_{false}; uint64_t wiz_next_ = 0; std::atomic<bool> wiz_unsaved_{false};      // wiz_unsaved_：結束校正的紀錄還沒寫成功，tick 會再試
+  void wiz_drop();                           // 結束校正，清掉紀錄
+  void wiz_settle(bool now = false);                         // 參數已還原，而且知道有沒有印完：讓人選，或直接結束
+  OpResult wiz_start(const cJSON *b), wiz_pick(const cJSON *b);
+  std::mutex wiz_io_;                        // 一次只有一個人寫 wizard.json；flow_ → wiz_io_ → m_
+  bool wiz_restore(), wiz_store(), wiz_write(const Wiz &w);           // 需持有 flow_
+  void wiz_load();
+  void off_tick();
+  // 關插座。先請印表機放開卡片，這樣從它的螢幕也不能開始列印；再確認溫度和加熱，最後才送出。斷電前或使用者解除之前，都不能開始別的動作
+  Platform::Push power_off(bool manual, std::string &err);
+  bool idle_raw(std::string &why) const, cold(std::string &why);
+  OpResult off_release();                    // 結束等待。停機了要重開印表機才能用。需持有 flow_
+  std::atomic<bool> off_hold_{false}; uint32_t off_hold_epoch_ = 0; uint64_t off_at_ = 0; std::atomic<bool> off_told_{false}; bool off_sent_ = false;      // off_sent_：這次真的要送出了
+  bool off_pending_ = false; uint64_t off_cool_ = 0; uint32_t off_epoch_ = 0;      // 由 m_ 保護
   void notice(const std::string &title, const std::string &body, bool urgent);
   bool flow_wait(std::string &why);
   bool enter(std::string &why);              // 等到輪到自己，並再確認一次印表機閒置；成功時持有 flow_
-  void area(float &x, float &y) const;       // 床面大小：設定 → 印表機回報 → 220
+  bool area(float &x, float &y) const;       // 床面大小：設定 → 印表機回報 → 220
+  enum class Gone { Yes, Absent, No, Unknown };      // Absent：清單裡沒有。卡片讀取失敗時清單也可能少東西，不能當成確定刪掉了
+  Gone sd_listed(const std::string &sfn, uint32_t &size), sd_gone(const std::string &sfn); bool clean_left(bool test, bool *sure = nullptr); std::string left_name(Link link) const; void left_read(); std::string left_[2];      // 需持有 flow_
+  // 沒傳完、又沒有確定刪掉的檔案：不顯示也不能印，直到確定刪掉或同名檔案重新傳完。left_bad_：紀錄讀不到，不知道是哪一個，先都不能印。由 m_ 保護
+  std::vector<std::string> suspects_; std::string suspect_seen_; bool left_bad_ = false;
+  std::vector<std::string> retired_; bool retire(const std::string &sfn);      // 重新傳完、已經沒問題，但紀錄還沒改成功的檔名；tick 會再試
+  OpResult clean_now(const std::string &want); bool suspect(const std::string &sfn, bool add); bool no_print(const std::string &sfn) const;
   OpResult std_upload(const std::string &name, int64_t need), std_finish(bool print, std::string *sfn);
   void bed_clear();
   void bed_publish();                        // 把目前的校正狀態一次交給畫面
@@ -148,6 +181,12 @@ private:
   std::mutex io_m_;                          // 一次只有一個人寫紀錄。順序是 io_m_ → m_
   bool flush_records(bool now = false);      // now：不等重試時間
   void save_job() { if (job_.active && job_.id && !job_.sfn.empty()) job_dirty_ = true; }        // 需持有 m_
+  bool card_name(const std::string &name, std::string &sfn), drop_metas(const std::string &sfn);      // drop_metas：這個短檔名的每一種大小都作廢
+  bool block_meta(uint32_t size, const std::string &name), store_blocks();      // 存進板子，重開之後也有效。回傳 false：沒存成功
+  void unblock_meta(const std::string &name);
+  static bool test_file(const std::string &sfn);      // 校正精靈做的測試件
+  std::shared_ptr<GcodeMeta> find_meta(const std::string &sfn, uint32_t size, std::string *name) const;
+  std::set<std::pair<uint32_t, std::string>> no_meta_;       // 由 m_ 保護：不能確定內容的檔案大小和檔名
   void forget_file(const std::string &sfn);  // 檔案換過或刪掉了：紀錄裡的舊列印不能再印一次
   std::string meta_path(const std::string &sfn, uint32_t size) const;
   bool save_meta(const std::string &sfn, uint32_t size, const std::string &name, const GcodeMeta &m);
@@ -167,13 +206,13 @@ private:
   std::vector<Hist> hist_;
   static std::string hist_item(const Hist &h);
   // 累計使用量；svc：上次保養之後
-  struct Stats { uint32_t jobs = 0, ok = 0; double secs = 0, grams = 0, svc_secs = 0; time_t svc_at = 0; } stats_;
+  struct Stats { uint32_t jobs = 0, ok = 0; double secs = 0, grams = 0, svc_secs = 0; time_t svc_at = 0; double spool = -1; } stats_;      // spool：這捲線材剩幾克，-1 = 沒有在記
   static std::string stats_str(const Stats &s);
 
   struct Temp { uint16_t n, ns, b, bs; };
   std::vector<Temp> temps_; uint64_t last_temp_ = 0;
   bool find_pending_ = false, find_restored_ = false; int find_tries_ = 0;
-  uint64_t sd_try_ = 0, left_next_ = 0; std::atomic<bool> maint_{false};
+  uint64_t sd_try_ = 0, test_next_ = 0, retire_next_ = 0; std::atomic<bool> maint_{false};
   std::mutex bed_m_; Bed bed_; std::atomic<int> bed_mode_{0}; std::atomic<int> bed_z_{0}, bed_coarse_{0}, bed_rev_{0};   // 單位 0.01 mm
   // 通知只送給發生當下的那一組設定；換了主題、伺服器或關掉，排隊中的就作廢
   struct Notice { std::string title, body; bool urgent; int tries; uint64_t next; };

@@ -104,7 +104,7 @@ Reply Api::setup(Req &r) {
   J j = read_json(r);
   if (!j) return err(400, "資料格式不正確");
   std::string pw;
-  gets(j.get(), "ssid", s.ssid); gets(j.get(), "wifi_pass", s.wifi_pass); gets(j.get(), "password", pw); gets(j.get(), "name", s.name);
+  gets(j.get(), "ssid", s.ssid); gets(j.get(), "wifi_pass", s.wifi_pass); gets(j.get(), "password", pw); gets(j.get(), "name", s.name); { std::string v; if (gets(j.get(), "lang", v) && v == "en") { s.lang = v; if (s.name == "3D 印表機") s.name = "3D printer"; } }
   s.name = clean(s.name, 48); if (s.name.empty()) s.name = "3D 印表機";
   if (s.ssid.empty() || s.ssid.size() > 32) return err(400, "請選擇 WiFi");
   if (!s.wifi_pass.empty() && (s.wifi_pass.size() < 8 || s.wifi_pass.size() > 63)) return err(400, "WiFi 密碼要 8 到 63 個字元");
@@ -112,7 +112,8 @@ Reply Api::setup(Req &r) {
   if (s.api_key.empty()) s.api_key = app_.random_hex(16);
   if (!app_.save_settings(s, true)) return err(500, "設定存不進去");
   Reply x = json("{\"ok\":true,\"msg\":\"設定完成\",\"api_key\":" + jstr(s.api_key) + "}");
-  app_.flush_now(); app_.plat.restart();
+  if (!app_.flush_now()) x = json("{\"ok\":true,\"unsaved\":true,\"msg\":\"設定完成。有些列印紀錄沒有存成功\",\"api_key\":" + jstr(s.api_key) + "}");
+  app_.plat.restart();
   return x;
 }
 
@@ -120,7 +121,7 @@ Reply Api::settings_get() {
   const Settings s = app_.settings();
   return json("{\"name\":" + jstr(s.name) + fmtf(",\"bed_x\":%d,\"bed_y\":%d,\"nozzle_max\":%d,\"bed_max\":%d,\"baud\":%d", s.bed_x, s.bed_y, s.nozzle_max, s.bed_max, s.baud) + ",\"ssid\":" + jstr(s.ssid) + ",\"api_key\":" + jstr(s.api_key) + ",\"mqtt_on\":" + (s.mqtt_on ? "true" : "false") +
     ",\"mqtt_host\":" + jstr(s.mqtt_host) + ",\"mqtt_port\":" + std::to_string(s.mqtt_port) + ",\"mqtt_user\":" + jstr(s.mqtt_user) + ",\"mqtt_has_pass\":" + (s.mqtt_pass.empty() ? "false" : "true") +
-    ",\"camera\":" + jstr(s.camera) + ",\"ntfy_on\":" + (s.ntfy_on ? "true" : "false") + ",\"ntfy_server\":" + jstr(s.ntfy_server) + ",\"ntfy_topic\":" + jstr(s.ntfy_topic) + ",\"net\":" + app_.plat.net_json() + ",\"sys\":" + app_.plat.sys_json() + "}");
+    ",\"camera\":" + jstr(s.camera) + ",\"ntfy_on\":" + (s.ntfy_on ? "true" : "false") + ",\"ntfy_server\":" + jstr(s.ntfy_server) + ",\"ntfy_topic\":" + jstr(s.ntfy_topic) + ",\"off_on\":" + (s.off_on ? "true" : "false") + ",\"off_url\":" + jstr(s.off_url) + ",\"lang\":" + jstr(s.lang) + ",\"net\":" + app_.plat.net_json() + ",\"sys\":" + app_.plat.sys_json() + "}");
 }
 
 Reply Api::settings_post(Req &r) {
@@ -157,6 +158,14 @@ Reply Api::settings_post(Req &r) {
   }
   if (const cJSON *p = cJSON_GetObjectItemCaseSensitive(j.get(), "ntfy_on")) s.ntfy_on = cJSON_IsTrue(p);
   if (s.ntfy_on && s.ntfy_topic.empty()) s.ntfy_topic = "ferry-" + app_.random_hex(8);      // 知道主題的人就看得到通知，所以用猜不到的
+  if (gets(j.get(), "off_url", v)) {
+    v = clean(v, 200);
+    if (!v.empty() && v.compare(0, 7, "http://") && v.compare(0, 8, "https://")) return err(400, "插座的網址要以 http:// 或 https:// 開頭");
+    s.off_url = v;
+  }
+  if (const cJSON *p = cJSON_GetObjectItemCaseSensitive(j.get(), "off_on")) s.off_on = cJSON_IsTrue(p);
+  if (s.off_on && s.off_url.empty()) return err(400, "請先填插座的網址");
+  if (gets(j.get(), "lang", v)) { if (v != "zh" && v != "en") return err(400, "資料格式不正確"); s.lang = v; }
   std::string cur;
   const bool sensitive = cJSON_GetObjectItemCaseSensitive(j.get(), "new_password") || cJSON_GetObjectItemCaseSensitive(j.get(), "ssid");
   if (sensitive) {
@@ -174,7 +183,10 @@ Reply Api::settings_post(Req &r) {
     s.ssid = v; s.wifi_pass = wp; net = true;
   }
   if (const cJSON *p = cJSON_GetObjectItemCaseSensitive(j.get(), "new_api_key")) if (cJSON_IsTrue(p)) s.api_key = app_.random_hex(16);
+  if (app_.uploading() && s.baud != app_.settings().baud) return err(409, "正在傳檔，稍後再換鮑率");
   if (net && app_.uploading()) return err(409, "正在傳檔，稍後再換 WiFi");
+  struct Turn { App &a; bool on = false; ~Turn() { if (on) a.turn_end(); } } turn{app_};      // 換鮑率時不能剛好開始傳檔
+  if (s.baud != app_.settings().baud) { std::string why; if (!(turn.on = app_.turn_begin(why))) return err(409, why); }
   if (!app_.save_settings(s, net)) return err(500, "設定存不進去");
   if (pw_changed) {                       // 其他裝置全部登出，只留目前這一個
     const std::string t = cookie_token(r);
@@ -243,7 +255,7 @@ Reply Api::upload_octo(Req &r) {
   up.on = false;
   const OpResult f = app_.upload_finish(print);
   if (!f.ok) return err(409, f.msg);
-  Reply x = json("{\"done\":true,\"files\":{\"local\":{\"name\":" + jstr(name) + ",\"path\":" + jstr(name) + ",\"origin\":\"local\"}}}");
+  Reply x = json("{\"done\":true,\"message\":" + jstr(f.msg) + ",\"files\":{\"local\":{\"name\":" + jstr(name) + ",\"path\":" + jstr(name) + ",\"origin\":\"local\"}}}");
   x.status = 201;
   return x;
 }
@@ -254,7 +266,7 @@ Reply Api::ota(Req &r) {
   Reply x;
   auto fail = [&](int st, const std::string &m) { x = err(st, m); x.close = true; return x; };
   if (s.job == Job::Printing || s.job == Job::Paused) return fail(409, "列印中不能更新");
-  if (r.length < 100 * 1024 || r.length > 6 * 1024 * 1024) return fail(400, "這不是PrintFerry 的更新檔");
+  if (r.length < 100 * 1024 || r.length > 6 * 1024 * 1024) return fail(400, "這不是 PrintFerry 的更新檔");
   std::unique_ptr<char[]> t(new char[4096]);
   if (!app_.maint_begin(why)) return fail(409, why);
   struct M { App &a; bool on = true; ~M() { if (on) a.maint_end(); } } maint{app_};      // 成功的話一直鎖到重開
@@ -269,8 +281,8 @@ Reply Api::ota(Req &r) {
   }
   if (!app_.plat.ota_end(true, e)) return fail(400, e);
   maint.on = false;
-  app_.flush_now(); app_.plat.restart();
-  return ok("更新完成，正在重新啟動");
+  const bool saved = app_.flush_now(); app_.plat.restart();        // 新版已經就緒，一定要重開
+  return ok(std::string("更新完成，正在重新啟動") + (saved ? "" : "。有些列印紀錄沒有存成功"));
 }
 
 // OrcaSlicer 與其他工具會讀的 OctoPrint 格式
@@ -335,7 +347,7 @@ Reply Api::handle(Req &r) {
     if (p == "/api/settings") return settings_post(r);
     if (p == "/api/notify/test") return from(app_.notify_test());
     if (p == "/api/ota") return ota(r);
-    if (p == "/api/restart") { std::string why; if (!app_.maint_begin(why)) return err(409, why); app_.flush_now(); app_.plat.restart(); return ok("正在重新啟動"); }
+    if (p == "/api/restart") { std::string why; if (!app_.maint_begin(why)) return err(409, why); if (!app_.flush_now() && query_param(r.query, "force") != "1") { app_.maint_end(); Reply x = json("{\"ok\":false,\"unsaved\":true,\"msg\":\"有紀錄還沒存進板子，現在重開會遺失\"}"); x.status = 409; return x; } app_.plat.restart(); return ok("正在重新啟動"); }
     return err(404, "沒有這個功能");
   }
   if (p == "/api/state") return json(app_.state_json());

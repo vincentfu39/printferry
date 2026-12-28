@@ -1,4 +1,11 @@
 'use strict';
+// 介面用中文寫；語言是英文時用 en.js 的字典換掉。檔名等使用者的文字用 raw() 包起來，不會被翻譯
+const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) { } } };
+const LANG = (() => { const q = new URLSearchParams(location.search).get('lang'); if (q === 'zh' || q === 'en') store.set('lang', q); const v = store.get('lang'); return v === 'zh' || v === 'en' ? v : /^zh/i.test(navigator.language) ? 'zh' : 'en'; })();
+document.documentElement.lang = LANG === 'en' ? 'en' : 'zh-Hant';
+const tr = LANG === 'en' ? translate : s => s, raw = s => document.createTextNode(s), join = (...a) => raw(a.filter(Boolean).map(tr).join(LANG === 'en' ? ', ' : '，'));
+function put(e, s, own) { if (e._t !== s) { e._t = s; e.textContent = own ? s : tr(s); } }        // 一樣的內容不重寫，讀字的軟體才不會一直重念
+function langPick(then) { const l = h('select', { 'aria-label': 'Language', onchange: async () => { store.set('lang', l.value); if (then) await then(l.value); location.replace(location.pathname); } }, h('option', { value: 'en' }, 'English'), h('option', { value: 'zh' }, raw('繁體中文'))); l.value = LANG; return l; }
 const $ = s => document.querySelector(s), NS = 'http://www.w3.org/2000/svg';
 // 建立元素；文字一律用 textContent，不會執行檔名裡的 HTML
 function h(tag, a = {}, ...kids) {
@@ -7,9 +14,9 @@ function h(tag, a = {}, ...kids) {
     if (v == null || v === false) continue;
     if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
     else if (k === 'value') e.value = v;
-    else e.setAttribute(k, v === true ? '' : v);
+    else e.setAttribute(k, v === true ? '' : /^(aria-label|placeholder|alt|title)$/.test(k) ? tr(v) : v);
   }
-  for (const c of kids.flat()) if (c != null && c !== false) e.append(c.nodeType ? c : document.createTextNode(c));
+  for (const c of kids.flat()) if (c != null && c !== false) e.append(c.nodeType ? c : document.createTextNode(typeof c === 'string' ? tr(c) : c));
   return e;
 }
 const S = { st: null, meta: null, metaKey: '', temps: [], sel: new Set(), tab: 'job', lost: 0, up: null, files: null, step: 10, seq: 0, log: [], name: 'PrintFerry', set: null, camera: '' };
@@ -18,10 +25,10 @@ async function api(path, body, opt = {}) {
   let r;
   try {
     r = await fetch('/api/' + path, body === undefined ? { cache: 'no-store', signal: opt.signal } : { method: 'POST', headers: { 'X-XLB': '1', 'Content-Type': 'application/json' }, body: body === null ? undefined : JSON.stringify(body) });
-  } catch (e) { throw Object.assign(new Error('連不到PrintFerry'), { offline: true }); }
+  } catch (e) { throw Object.assign(new Error('連不到 PrintFerry'), { offline: true }); }
   const j = await r.json().catch(() => ({}));
   if (r.status === 401 && path !== 'login') { stopPoll(); gateLogin(); throw Object.assign(new Error('請先登入'), { quiet: true }); }
-  if (!r.ok) throw new Error(j.msg || '操作沒有成功');
+  if (!r.ok) throw Object.assign(new Error(j.msg || '操作沒有成功'), { unsaved: j.unsaved });
   return j;
 }
 function toast(msg, bad) { const t = h('div', { class: 'toast' + (bad ? ' err' : '') }, msg); $('#toasts').append(t); setTimeout(() => t.remove(), bad ? 7000 : 3500); }
@@ -45,14 +52,14 @@ function ask(title, text, yes, cls = 'danger') {
 }
 const mins = m => { m = Math.max(0, Math.round(m)); const H = Math.floor(m / 60); return H ? `${H} 小時 ${m % 60} 分` : `${m} 分`; };
 const mb = b => b > 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.ceil(b / 1024) + ' KB';
-const base = n => (n || '').replace(/\.(gcode|gco|g)$/i, '');
-const MATS = { PLA: { nozzle: 210, bed: 55 }, PETG: { nozzle: 235, bed: 75 }, TPU: { nozzle: 225, bed: 45 } };
-const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) { } } };
-const idleNow = () => !!(S.st && S.st.ready && !S.st.halted && S.st.job === 'idle' && !S.up && !S.st.upload && !S.st.filament && !S.st.bed && !S.st.plr);
+const base = n => { n = n || ''; const f = n.replace(/\.(gcode|gco|g)$/i, ''); return f === n && /^(讀取檔名中|SD 卡測試|共振補償測試塔|線性擠出測試線)$/.test(n) ? tr(n) : f; };       // 使用者的檔案都有副檔名；沒有的才是板子自己取的名字，要翻譯
+const MATS = { PLA: { nozzle: 210, bed: 55, fan: 100 }, PETG: { nozzle: 235, bed: 75, fan: 40 }, TPU: { nozzle: 225, bed: 45, fan: 60 } };
+const locked = s => !!(s && (s.off_wait || s.unsure));      // 等插座斷電，或還不知道有沒有列印
+const idleNow = () => !!(!locked(S.st) && S.st && S.st.ready && !S.st.halted && S.st.job === 'idle' && !S.up && !S.st.upload && !S.st.filament && !S.st.bed && !S.st.plr);
 // 從檔案清單或紀錄開始列印；大小要和當時的一樣，印表機才會開始
 async function startFile(f, btn) {
-  let warn = ''; try { const m = await api(`meta?file=${encodeURIComponent(f.file)}&size=${f.size}`); if (!m.fits) warn = `注意：這個檔案的範圍超出 ${area().join(' × ')} mm 的床面，可能是給別台印表機用的。`; } catch (e) { if (e.quiet) return; }
-  if (await ask('開始列印？', `${warn}${base(f.name)}。會印卡片裡目前的這個檔案，請確認床面已清空。`, '開始列印', 'main') && await act('start', { file: f.file, size: f.size }, btn)) go('job');
+  let warn = ''; try { const m = await api(`meta?file=${encodeURIComponent(f.file)}&size=${f.size}`); if (!m.fits) warn = `注意：這個檔案的範圍超出 ${area().join(' × ')} mm 的床面，可能是給別台印表機用的。`; const g = m.grams || m.mm * .00298, sp = S.st && S.st.spool; if (sp != null && g > sp) warn += `線材可能不夠：要用約 ${Math.ceil(g)} g，這捲大約只剩 ${Math.round(sp)} g。`; } catch (e) { if (e.quiet) return; }
+  if (await ask('開始列印？', [warn && h('b', {}, warn), warn && h('br'), raw(base(f.name)), h('br'), '會印卡片裡目前的這個檔案，請確認床面已清空。'], '開始列印', 'main') && await act('start', { file: f.file, size: f.size }, btn)) go('job');
 }
 const active = () => S.st && (S.st.job === 'printing' || S.st.job === 'paused');
 
@@ -84,27 +91,27 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) poll
 function gate(...kids) { $('#app').replaceChildren(h('div', { class: 'gate' }, ...kids)); }
 function gateLogin() {
   const pw = h('input', { type: 'password', id: 'pw', autocomplete: 'current-password', required: true }), b = h('button', { class: 'btn main' }, '登入');
-  gate(h('h1', {}, S.name), h('form', { onsubmit: async e => {
+  gate(h('h1', {}, raw(S.name)), h('form', { onsubmit: async e => {
     e.preventDefault(); b.disabled = true;
     try { await api('login', { password: pw.value }); start(); } catch (x) { toast(x.message, true); b.disabled = false; pw.select(); }
-  } }, h('input', { type: 'text', autocomplete: 'username', value: 'admin', hidden: true }), h('label', { for: 'pw' }, '管理密碼'), pw, b));
+  } }, h('input', { type: 'text', autocomplete: 'username', value: 'admin', hidden: true }), h('label', { for: 'pw' }, '管理密碼'), pw, b), h('div', { class: 'lang' }, langPick()));
   pw.focus();
 }
 function wifiPicker() {
   const list = h('datalist', { id: 'ssids' }), ssid = h('input', { id: 'ssid', list: 'ssids', required: true, maxlength: 32, autocomplete: 'off', autocapitalize: 'none' });
   const note = h('p', { class: 'hint' }, '正在尋找附近的 WiFi…');
-  const scan = async () => { try { const r = await api('wifi/scan'); list.replaceChildren(...r.map(x => h('option', { value: x.ssid }))); note.textContent = r.length ? `找到 ${r.length} 個 WiFi，點欄位選擇，或直接輸入` : '沒有找到，請直接輸入名稱'; } catch (e) { note.textContent = '請直接輸入 WiFi 名稱'; } };
+  const scan = async () => { try { const r = await api('wifi/scan'); list.replaceChildren(...r.map(x => h('option', { value: x.ssid }))); put(note, r.length ? `找到 ${r.length} 個 WiFi，點欄位選擇，或直接輸入` : '沒有找到，請直接輸入名稱'); } catch (e) { put(note, '請直接輸入 WiFi 名稱'); } };
   return { ssid, list, note, scan };
 }
 function gateSetup() {
   const w = wifiPicker(), wp = h('input', { id: 'wp', type: 'password', maxlength: 63, autocomplete: 'off' }), pw = h('input', { id: 'np', type: 'password', minlength: 8, maxlength: 64, required: true, autocomplete: 'new-password' });
   const b = h('button', { class: 'btn main' }, '完成設定');
-  gate(h('h1', {}, '把印表機連上 WiFi'), h('p', { class: 'dim' }, '只支援 2.4 GHz 的 WiFi。這些資料只存在這塊板子裡。'),
+  gate(h('div', { class: 'lang' }, langPick()), h('h1', {}, '把印表機連上 WiFi'), h('p', { class: 'dim' }, '只支援 2.4 GHz 的 WiFi。這些資料只存在這塊板子裡。'),
     h('form', { onsubmit: async e => {
       e.preventDefault(); b.disabled = true;
       try {
-        const r = await api('setup', { ssid: w.ssid.value, wifi_pass: wp.value, password: pw.value });
-        gate(h('h1', {}, '設定完成'), h('p', {}, '板子正在重新啟動。請把手機或電腦連回家裡的 WiFi，再打開：'), h('p', { class: 'key', style: 'margin:16px 0' }, 'http://printferry.local'),
+        const r = await api('setup', { ssid: w.ssid.value, wifi_pass: wp.value, password: pw.value, lang: LANG });
+        gate(h('h1', {}, '設定完成'), r.unsaved && h('p', { class: 'bad' }, '有些列印紀錄沒有存成功。'), h('p', {}, '板子正在重新啟動。請把手機或電腦連回家裡的 WiFi，再打開：'), h('p', { class: 'key', style: 'margin:16px 0' }, 'http://printferry.local'),
           h('p', {}, '在 OrcaSlicer 新增印表機連線時，類型選 OctoPrint，API 金鑰填：'), h('p', { class: 'key', style: 'margin:16px 0' }, r.api_key), h('p', { class: 'hint' }, '之後在「設定」頁也看得到這組金鑰。'));
       } catch (x) { toast(x.message, true); b.disabled = false; }
     } }, h('label', { for: 'ssid' }, 'WiFi 名稱'), w.ssid, w.list, w.note, h('label', { for: 'wp' }, 'WiFi 密碼'), wp,
@@ -119,16 +126,20 @@ function shell() {
   const nav = h('nav', { class: 'nav', 'aria-label': '主選單' }, TABS.map(([k, n]) => h('button', { 'data-t': k, onclick: () => go(k) }, n)));
   V.banner = h('div', { hidden: true, role: 'alert' });
   V.estop = h('button', { class: 'btn stop estop', onclick: async () => { if (await ask('緊急停止印表機？', '會關掉加熱和馬達，這次列印無法繼續。之後要把印表機關機再開機。網頁要經過 WiFi 才送得到；人在旁邊時，直接關電源最快。', '緊急停止')) act('estop'); } }, '緊急停止');
-  V.main = h('main'); V.guide = h('section', { class: 'guide', hidden: true, 'aria-live': 'polite', 'aria-label': '需要你處理的事' }); V.brand = h('div', { class: 'brand' }, S.name);
+  V.main = h('main'); V.guide = h('section', { class: 'guide', hidden: true, 'aria-live': 'polite', 'aria-label': '需要你處理的事' }); V.brand = h('div', { class: 'brand' }, raw(S.name));
   $('#app').replaceChildren(V.banner, h('header', { class: 'top' }, V.brand, nav, V.estop), V.guide, V.main);
 }
 
 // 換線步驟與斷電續印：不管在哪一頁都會出現在最上面
 function drawGuide() {
-  const s = S.st, f = s && s.filament, g = V.guide, rec = !!(s && s.recover), k = JSON.stringify([f || (s && s.plr && s.job === 'idle'), s && s.job, s && s.sess, s && s.job_id, rec, rec && s.job_id]);
+  const s = S.st, f = s && s.filament, g = V.guide, rec = !!(s && s.recover), calm = !!(s && s.job === 'idle' && !f && !rec && !s.plr), wz = calm && s.wiz && s.wiz.state === 'choose' && S.tab !== 'calib', off = calm && !wz && s.off_in != null && (s.off_in < 0 ? -1 : Math.ceil(s.off_in / 60)), held = (s && s.off_wait) || 0, odd = !!(s && s.unsure), k = JSON.stringify([held, odd, f || (s && s.plr && s.job === 'idle'), s && s.job, s && s.sess, s && s.job_id, rec, rec && s.job_id, wz, off]);
   if (g.dataset.k === k) return; g.dataset.k = k;
-  g.hidden = !(f || rec || (s && s.plr && s.job === 'idle')); if (g.hidden) return g.replaceChildren();
+  g.hidden = !(held || odd || f || rec || wz || off !== false || (s && s.plr && s.job === 'idle')); if (g.hidden) return g.replaceChildren();
   const B = (n, op, a, c = '') => h('button', { class: 'btn ' + c, onclick: e => act(op, a, e.currentTarget) }, n);
+  if (held) return g.replaceChildren(h('div', {}, h('h2', {}, held > 1 ? '插座沒有斷電' : '正在等插座關閉電源'), h('p', {}, held > 1 ? '已要求插座關閉電源，但印表機還有電。請檢查插座和網址。印表機已停機，可以直接關掉它的電源。' : '印表機已停機，斷電前不能開始列印。'), h('div', { class: 'row' }, B(held > 1 ? '知道了' : '不等了', 'off_release', {}))));
+  if (odd) return g.replaceChildren(h('div', {}, h('h2', {}, '請看一下印表機'), h('p', {}, '印表機裡有一個檔案還開著，可能是暫停中的列印。是的話，請在印表機螢幕上繼續或停止。'), h('div', { class: 'row' }, h('button', { class: 'btn', onclick: async e => { const b = e.currentTarget; if (await ask('確定沒有暫停中的列印？', '床面上如果有印到一半的東西，請先在印表機螢幕上處理。', '沒有在列印', 'main')) act('still_idle', {}, b); } }, '沒有在列印'))));
+  if (wz) return g.replaceChildren(h('div', {}, h('h2', {}, '測試件印完了'), h('p', {}, '看看哪一段最漂亮，選了才會存進印表機。'), h('div', { class: 'row' }, h('button', { class: 'btn main', onclick: () => go('calib') }, '去選結果'))));
+  if (off !== false) return g.replaceChildren(h('div', {}, h('h2', {}, off < 0 ? '降溫後會關掉插座' : `${off} 分鐘後關掉插座`), h('p', {}, '開始列印或操作印表機就會重新計時。'), h('div', { class: 'row' }, B('這次不要關', 'off_cancel', {}))));
   if (rec && !f) return g.replaceChildren(h('div', {}, h('h2', {}, '正在準備接著印'), h('p', {}, '印表機正在加熱並讓 X、Y 歸零，完成後會回到上次中斷的地方。'), h('div', { class: 'row' }, B('停止，不要接著印', 'stop', { job: s.job_id }, 'stop'))));
   if (!f) return g.replaceChildren(h('div', {}, h('h2', {}, '上次的列印因為斷電沒印完'), h('p', {}, '床面上的半成品還在原位、沒有鬆脫，才能接著印。印表機會先加熱並讓 X、Y 歸零。'), h('div', { class: 'row' },
     h('button', { class: 'btn main', onclick: async e => { const b = e.currentTarget; if (await ask('接著上次的地方繼續印？', '請確認半成品沒有移動，噴頭附近也沒有東西擋住。', '接著印', 'main')) act('plr_resume', {}, b); } }, '接著印'), B('放棄上次的列印', 'plr_cancel', {}))));
@@ -150,14 +161,14 @@ function go(t) {
 }
 function refresh() {
   const s = S.st, b = V.banner; let m = '', info = false;
-  if (S.lost > 3) m = active() ? '連不到PrintFerry，正在重試。列印不受影響，印表機會自己讀 SD 卡印完。' : '連不到PrintFerry，正在重試。';
+  if (S.lost > 3) m = active() ? '連不到 PrintFerry，正在重試。列印不受影響，印表機會自己讀 SD 卡印完。' : '連不到 PrintFerry，正在重試。';
   else if (s && !s.connected) m = '沒有偵測到印表機。請檢查 USB 線，並確認印表機已開機。';
-  else if (s && s.halted) m = '印表機已停機' + (s.error ? `：${s.error}` : '') + '。請把印表機關機再開機。';
+  else if (s && s.halted && !s.off_wait) m = '印表機已停機' + (s.error ? `：${s.error}` : '') + '。請把印表機關機再開機。';
   else if (s && s.job !== 'paused' && !s.filament && s.busy === '等待你在印表機上確認') { m = '印表機在等你確認，請看印表機螢幕。'; info = true; }
-  b.hidden = !m; b.className = 'banner' + (info ? ' info' : ''); if (b.textContent !== m) b.textContent = m;
+  b.hidden = !m; b.className = 'banner' + (info ? ' info' : ''); put(b, m);
   drawGuide();
   if (s) V.estop.disabled = !s.connected || s.halted;
-  document.title = active() && s.print ? `${Math.floor(s.print.progress * 100)}%　${S.name}` : S.name;
+  document.title = active() && s.print ? `${Math.floor(s.print.progress * 100)}% ${S.name}` : S.name;
   if (V.update) V.update();
 }
 
@@ -193,7 +204,7 @@ function drawParts(g) {
     const xs = q.map(v => v[0]), ys = q.map(v => v[1]), cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
     const isOff = off.has(i), now = pr && pr.object === i && !isOff && S.st.job === 'printing', sel = S.sel.has(i), one = o.length === 1;
     const pick = () => { if (S.metaKey !== mine) return; if (!p.can) return toast(S.meta.comments ? NOLABEL : '印表機最多只能單獨停止前 32 個零件', true); sel ? S.sel.delete(i) : S.sel.add(i); refresh(); };
-    const e = h('s:g', { class: `part${isOff ? ' off' : ''}${now ? ' now' : ''}${sel ? ' sel' : ''}${p.can ? '' : ' fixed'}`, role: 'checkbox', tabindex: 0, 'data-i': i, 'aria-checked': String(sel), 'aria-label': `第 ${i + 1} 個零件，${p.name}${isOff ? '，已停止' : now ? '，正在印' : ''}`, onclick: pick, onkeydown: k => { if (k.key === ' ' || k.key === 'Enter') { k.preventDefault(); pick(); } } },
+    const e = h('s:g', { class: `part${isOff ? ' off' : ''}${now ? ' now' : ''}${sel ? ' sel' : ''}${p.can ? '' : ' fixed'}`, role: 'checkbox', tabindex: 0, 'data-i': i, 'aria-checked': String(sel), 'aria-label': `第 ${i + 1} 個零件${p.name ? '，' + p.name : ''}${isOff ? '，已停止' : now ? '，正在印' : ''}`, onclick: pick, onkeydown: k => { if (k.key === ' ' || k.key === 'Enter') { k.preventDefault(); pick(); } } },
       h('s:polygon', { class: 'face', points: pts }), now && h('s:polygon', { class: 'ring', points: pts }), !one && h('s:text', { x: cx, y: cy }, i + 1));
     g.append(e);
   });
@@ -229,14 +240,14 @@ function tempsBlock(cls = '') {
   const el = h('section', { class: 'temps ' + cls, 'aria-label': '溫度' }, h('div', { class: 'tline' }, h('div', {}, h('i', { style: 'background:var(--red)' }), '噴頭', n, ns), h('div', {}, h('i', { style: 'background:var(--bed)' }), '熱床', b, bs)), c.svg);
   return { el, update() {
     const t = S.st && S.st.temp; n.textContent = t ? Math.round(t.nozzle) + '°' : '–'; b.textContent = t ? Math.round(t.bed) + '°' : '–';
-    ns.textContent = t && t.nozzle_set ? `目標 ${t.nozzle_set}°` : '沒有加熱'; bs.textContent = t && t.bed_set ? `目標 ${t.bed_set}°` : '沒有加熱';
+    put(ns, t && t.nozzle_set ? `目標 ${t.nozzle_set}°` : '沒有加熱'); put(bs, t && t.bed_set ? `目標 ${t.bed_set}°` : '沒有加熱');
     if (el.offsetParent) c.draw();
   } };
 }
 function sentence() {
   const s = S.st; if (!s) return '讀取中…';
   if (S.up || s.upload) return '正在把檔案寫進印表機的 SD 卡';
-  if (!s.connected) return '等待印表機連線'; if (s.halted) return '印表機已停機'; if (!s.ready) return '正在和印表機連線';
+  if (!s.connected) return '等待印表機連線'; if (s.halted) return s.off_wait ? '等插座斷電，先不能列印' : '印表機已停機'; if (!s.ready) return '正在和印表機連線';
   if (s.filament && active()) return s.filament.runout ? '線材用完了，等你換線' : '正在換線';
   if (s.job === 'paused') return '列印已暫停';
   if (s.pid && s.pid.state === 'running') return '正在校正噴頭溫度';
@@ -246,6 +257,7 @@ function sentence() {
     if (p.remaining_min < 0) return '正在列印'; const e = new Date(Date.now() + p.remaining_min * 6e4), day = e.toDateString() !== new Date().toDateString();
     return `還要 ${mins(p.remaining_min)}，${day ? `${e.getMonth() + 1} 月 ${e.getDate()} 日 ` : ''}${String(e.getHours()).padStart(2, '0')}:${String(e.getMinutes()).padStart(2, '0')} 印完`;
   }
+  if (locked(s)) return s.off_wait ? '等插座斷電，先不能列印' : '等你確認印表機的狀態';
   return '可以開始列印';
 }
 function dropTarget(el) {
@@ -265,29 +277,29 @@ function pageJob() {
   V.main.append(h('div', { class: 'job' }, h('section', { class: 'bench', 'aria-label': '零件' }, P.svg, msg, pick), h('section', { class: 'info' }, say, fname, last, rul, facts, acts, T.el, S.camera && cam('')), h('div', { class: 'job-more' }, T2.el, S.camera && cam(' mob'))));
   let mk = '', pk = '';
   V.update = () => {
-    const s = S.st, on = active(), p = s && s.print, u = S.up || (s && s.upload); const t = sentence(); if (say.textContent !== t) say.textContent = t;
+    const s = S.st, on = active(), p = s && s.print, u = S.up || (s && s.upload); const left = on && p && S.meta && S.meta.objects.length ? S.meta.objects.length - p.cancelled.length : -1; put(say, left === 0 ? '所有零件都已停止，可以結束列印了' : sentence());
     rul.hidden = facts.hidden = !(on || u); acts.hidden = !on; pause.hidden = !!(s && s.filament); swap.hidden = !(s && s.job === 'printing' && !s.filament && !s.std);
-    fname.textContent = u ? base(u.name) : p ? base(p.name) + (s.job === 'paused' && !s.filament && !s.std ? '。暫停 45 秒後噴頭會降溫，按「繼續列印」會先重新加熱。' : '') : s && s.ready ? '在 OrcaSlicer 按「列印」，或把 G-code 檔案拖到床面上。' : '';
+    put(fname, u ? base(u.name) : p ? base(p.name || '讀取檔名中') + (s.job === 'paused' && !s.filament && !s.std ? (LANG === 'en' ? '. ' : '。') + tr('暫停 45 秒後噴頭會降溫，按「繼續列印」會先重新加熱。') : '') : s && s.ready ? '在 OrcaSlicer 按「列印」，或把 G-code 檔案拖到床面上。' : '', !!(u || p));
     const L = !on && !u && s && s.ready && s.last; last.hidden = !L;
-    if (L) { const t = `上次的「${base(L.name) || '未知檔案'}」${L.ok ? `印完了，花了 ${mins(L.secs / 60)}` : `沒有印完：${L.why || '原因不明'}`}`; if (lastP.textContent !== t) lastP.textContent = t; again.hidden = !L.file || !L.size; again.disabled = !idleNow(); }
+    if (L) { const t = `上次的「${base(L.name) || '未知檔案'}」${L.ok ? `印完了，花了 ${mins(L.secs / 60)}` : `沒有印完：${L.why || '原因不明'}`}`; put(lastP, t); again.hidden = !L.file || !L.size; again.disabled = !idleNow(); }
     if (u) { const q = u.total ? Math.min(1, u.received / u.total) : 0; R.set(q, `${Math.floor(q * 100)}%`, mb(u.total)); facts.replaceChildren(); }
     else if (on && p) {
       R.set(p.progress, `${(p.progress * 100).toFixed(p.progress < .1 ? 1 : 0)}%`, p.layers ? `共 ${p.layers} 層` : '');
       const f = (a, b) => h('div', {}, h('span', {}, a), h('b', {}, b));
-      facts.replaceChildren(...[p.layers && f('圖層', `${p.layer} / ${p.layers}`), f('已經印了', mins(p.elapsed / 60)), S.meta && S.meta.grams > 0 && f('線材', `${S.meta.grams.toFixed(1)} g`)].filter(Boolean));
-      pause.textContent = s.job === 'paused' ? '繼續列印' : '暫停'; const left = S.meta ? S.meta.objects.length - p.cancelled.length : -1; if (left === 0) say.textContent = '所有零件都已停止，可以結束列印了';
+      facts.replaceChildren(...[p.layers && f('圖層', `${p.layer} / ${p.layers}`), f('已經印了', mins(p.elapsed / 60)), S.meta && S.meta.grams > 0 && f('線材', `${S.meta.grams.toFixed(1)} g`), s.short && h('div', { class: 'bad' }, `這捲大約只剩 ${Math.round(s.spool)} g，可能不夠`)].filter(Boolean));
+      put(pause, s.job === 'paused' ? '繼續列印' : '暫停');
     }
     P.size(); drawParts(P.g);
     const parts = on && S.meta && S.meta.objects.length;
-    const k = `${on}|${!!u}|${!!parts}|${s && s.ready}|${s && s.job}|${p && p.has_meta}|${!!S.meta}`;
-    if (k !== mk) { mk = k; msg.hidden = !!parts; msg.replaceChildren(...(u ? [h('p', {}, s && s.std ? '這台印表機經序列埠收檔，會比較慢。傳完之前請不要拔 SD 卡或關機' : '傳完之前請不要拔 SD 卡或關機')] : on ? [h('p', {}, p && p.has_meta && !S.meta ? '正在讀取零件圖…' : p && p.has_meta ? '這個檔案沒有標示零件' : '沒有這個檔案的零件資料'), h('p', { class: 'dim small' }, '在 OrcaSlicer 的「其他」打開「物件排除」，再從 OrcaSlicer 或這個網頁傳檔，就能在這裡單獨停止零件。')] : [h('button', { class: 'btn main', disabled: !(s && s.ready), onclick: filePick }, '選擇 G-code 檔案')])); }
+    const k = `${on}|${!!u}|${!!parts}|${s && s.ready}|${s && s.job}|${p && p.has_meta}|${!!S.meta}|${locked(s)}`;
+    if (k !== mk) { mk = k; msg.hidden = !!parts; msg.replaceChildren(...(u ? [h('p', {}, s && s.std ? '這台印表機經序列埠收檔，會比較慢。傳完之前請不要拔 SD 卡或關機' : '傳完之前請不要拔 SD 卡或關機')] : on ? [h('p', {}, p && p.has_meta && !S.meta ? '正在讀取零件圖…' : p && p.has_meta ? '這個檔案沒有標示零件' : '沒有這個檔案的零件資料'), h('p', { class: 'dim small' }, '在 OrcaSlicer 的「其他」打開「物件排除」，再從 OrcaSlicer 或這個網頁傳檔，就能在這裡單獨停止零件。')] : [h('button', { class: 'btn main', disabled: !(s && s.ready) || locked(s), onclick: filePick }, '選擇 G-code 檔案')])); }
     const off = new Set(p ? p.cancelled : []), sel = [...S.sel].filter(i => parts && i < parts).sort((a, b) => a - b), a = sel.filter(i => !off.has(i)), z = sel.filter(i => off.has(i)), q = `${parts}|${a}|${z}|${off.size}|${s && s.job_id}`, job = s && s.job_id;
     if (q !== pk) {
-      pk = q; const list = v => v.length > 4 ? `${v.length} 個零件` : '第 ' + v.map(i => i + 1).join('、') + ' 個零件';
+      pk = q; const list = v => v.length > 4 ? `${v.length} 個零件` : `第 ${v.map(i => i + 1).join('、')} 個零件`;
       const many = async (v, cancel) => { for (const i of v) if (!await act('object', { index: i, cancel, job })) break; S.sel.clear(); refresh(); };
       pick.replaceChildren(...(!parts ? [] : !sel.length ? [h('p', { class: 'dim' }, S.meta.comments ? NOLABEL : off.size ? `已停止 ${off.size} 個，其他零件繼續印。點零件可以停止或復原。` : '有零件印壞了？點它就能單獨停止，其他的會繼續印。')] :
-        [h('p', {}, h('b', {}, '已選 ' + list(sel)), sel.length === 1 ? '　' + S.meta.objects[sel[0]].name : ''), h('div', { class: 'row' }, h('button', { class: 'btn text', onclick: () => { S.sel.clear(); refresh(); } }, '取消選取'),
-          z.length > 0 && h('button', { class: 'btn', onclick: () => many(z, false) }, '復原' + (a.length ? list(z) : '')),
+        [h('p', {}, h('b', {}, `已選 ${list(sel)}`), sel.length === 1 && S.meta.objects[sel[0]].name ? raw((LANG === 'en' ? ' ' : '　') + S.meta.objects[sel[0]].name) : ''), h('div', { class: 'row' }, h('button', { class: 'btn text', onclick: () => { S.sel.clear(); refresh(); } }, '取消選取'),
+          z.length > 0 && h('button', { class: 'btn', onclick: () => many(z, false) }, a.length ? `復原${list(z)}` : '復原'),
           a.length > 0 && h('button', { class: 'btn danger', onclick: async () => { if (await ask(`停止${list(a)}？`, '印表機會跳過選取的零件，其他零件繼續印。' + (S.st.std ? '這台印表機不會回報零件狀態，按下後請看一下是否真的跳過。' : '') + '停止後仍可復原，但中間少印的部分補不回來。', '停止零件')) many(a, true); } }, '停止零件'))].filter(Boolean)));
     }
     T.update(); T2.update();
@@ -299,7 +311,7 @@ async function chooseUpload(f) {
   if (!/\.(gcode|gco|g)$/i.test(f.name)) return toast('只能傳 .gcode、.gco 或 .g 檔案', true);
   if (S.up) return toast('正在傳另一個檔案', true); if (active()) return toast('正在列印，等列印結束後再傳', true);
   const d = $('#dlg'); let mode = -1; const b = (n, m, c) => h('button', { class: 'btn ' + c, onclick: () => { mode = m; d.close(); } }, n);
-  d.replaceChildren(h('h2', { id: 'dlg-t' }, base(f.name)), h('p', {}, `${mb(f.size)}。列印前請確認床面已清空。同名的舊檔案會被取代。`), h('div', { class: 'row' }, b('返回', -1, ''), b('只傳檔', 0, ''), b('傳檔並列印', 1, 'main')));
+  d.replaceChildren(h('h2', { id: 'dlg-t' }, raw(base(f.name))), h('p', {}, `${mb(f.size)}。列印前請確認床面已清空。同名的舊檔案會被取代。`), h('div', { class: 'row' }, b('返回', -1, ''), b('只傳檔', 0, ''), b('傳檔並列印', 1, 'main')));
   d.onclose = () => { if (mode >= 0) upload(f, mode); }; d.showModal();
 }
 function upload(f, print) {
@@ -318,31 +330,32 @@ function pageFiles() {
   const tools = h('div', { class: 'tools', hidden: true }, find, sort), none = h('p', { class: 'dim', hidden: true }, '沒有符合的檔案。');
   const list = h('ul', { class: 'list' }), note = h('p', { class: 'dim' }, '讀取 SD 卡…');
   const re = h('button', { class: 'btn', onclick: () => load(true) }, '重新讀取'), up = h('button', { class: 'btn main', onclick: filePick }, '選擇檔案');
+  const ln = h('p'), lb = h('button', { class: 'btn', onclick: async () => { if (await act('clean_left', { file: S.st.left }, lb)) load(true); } }, '刪除'), left = h('div', { hidden: true }, ln, h('div', { class: 'row' }, lb));
   const drop = h('div', { class: 'drop' }, up, h('span', { class: 'dim' }, '或把 G-code 檔案拖到這裡')); dropTarget(drop);
-  V.main.append(h('div', { class: 'page' }, h('div', { class: 'row', style: 'justify-content:space-between' }, h('h2', {}, 'SD 卡裡的檔案'), re), drop, note, tools, none, list));
+  V.main.append(h('div', { class: 'page' }, h('div', { class: 'row', style: 'justify-content:space-between' }, h('h2', {}, 'SD 卡裡的檔案'), re), drop, left, note, tools, none, list));
   async function load(force) {
     re.disabled = true;
-    try { const r = await api('files' + (force ? '?refresh=1' : '')); S.files = r.files; draw(); note.textContent = r.note ? `${r.note}。${r.files.length ? '下面是上次讀到的清單。' : ''}` : r.files.length ? '' : 'SD 卡裡沒有 G-code 檔案。'; note.hidden = !note.textContent; }
-    catch (e) { if (!e.quiet) note.textContent = e.message; } re.disabled = false;
+    try { const r = await api('files' + (force ? '?refresh=1' : '')); S.files = r.files; draw(); put(note, r.note ? `${r.note}。${r.files.length ? '下面是上次讀到的清單。' : ''}` : r.files.length ? '' : 'SD 卡裡沒有 G-code 檔案。'); note.hidden = !note._t; }
+    catch (e) { if (!e.quiet) put(note, e.message); } re.disabled = false;
   }
   const btns = [];
   function draw() {
     btns.length = 0; tools.hidden = S.files.length < 5;
     const q = tools.hidden ? '' : find.value.trim().toLowerCase(), fs = S.files.filter(f => f.name.toLowerCase().includes(q)), by = tools.hidden ? 'card' : sort.value;
-    if (by === 'name') fs.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant', { numeric: true })); else if (by === 'est') fs.sort((a, b) => (a.est || 1e9) - (b.est || 1e9)); else if (by === 'size') fs.sort((a, b) => b.size - a.size);
+    if (by === 'name') fs.sort((a, b) => a.name.localeCompare(b.name, LANG === 'en' ? 'en' : 'zh-Hant', { numeric: true })); else if (by === 'est') fs.sort((a, b) => (a.est || 1e9) - (b.est || 1e9)); else if (by === 'size') fs.sort((a, b) => b.size - a.size);
     none.hidden = !!fs.length || !S.files.length;
     list.replaceChildren(...fs.map(f => {
       const go1 = h('button', { class: 'btn', onclick: () => startFile(f, go1) }, '列印'), del = h('button', { class: 'btn text', onclick: async () => { if (await ask('刪除這個檔案？', `${f.name} 會從 SD 卡刪除，不能復原。`, '刪除') && await act('delete', { file: f.file }, del)) load(false); } }, '刪除'); btns.push(go1, del);
       return h('li', {}, f.meta ? h('img', { class: 'thumb', alt: '', loading: 'lazy', src: `/api/thumb?file=${encodeURIComponent(f.file)}&size=${f.size}`, onerror: e => { e.target.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACw='; } }) : h('span', { class: 'thumb' }),
-        h('div', {}, h('div', { class: 'n' }, base(f.name)), h('div', { class: 'dim small num' }, [f.est && mins(f.est / 60), f.objects > 1 && `${f.objects} 個零件`, mb(f.size)].filter(Boolean).join('，'))), h('div', { class: 'row' }, del, go1));
+        h('div', {}, h('div', { class: 'n' }, raw(base(f.name))), h('div', { class: 'dim small num' }, join(f.est && mins(f.est / 60), f.objects > 1 && `${f.objects} 個零件`, mb(f.size)))), h('div', { class: 'row' }, del, go1));
     })); V.update();
   }
-  V.update = () => { const idle = S.st && S.st.ready && !S.st.halted && S.st.job === 'idle' && !S.up && !S.st.upload; btns.forEach(b => b.disabled = !idle); up.disabled = !idle; };
+  V.update = () => { const idle = S.st && S.st.ready && !S.st.halted && S.st.job === 'idle' && !S.up && !S.st.upload; btns.forEach(b => b.disabled = !idle); up.disabled = lb.disabled = !idle; const l = S.st && S.st.left; left.hidden = !l; if (l) put(lb, l === '?' ? '清除紀錄' : '刪除'); if (l) put(ln, l === '?' ? '板子讀不到「沒傳完的檔案」紀錄，或是紀錄太多了。不知道哪個檔案不完整，所以先不能列印或傳檔。清除紀錄後，請把最近傳的檔案重新上傳再印。' : `SD 卡裡有一個不能印的檔案：${l}（沒傳完，或是用過的校正測試件）。請不要從印表機螢幕選它。`); };
   load(false);
 }
 
 // ---------------------------------------------------------------- 控制頁
-function drawLog() { const l = V.log; if (!l || !l.isConnected) return; const end = l.scrollHeight - l.scrollTop - l.clientHeight < 40; l.replaceChildren(...S.log.map(x => h('div', { class: x.d === '>' ? 'o' : /error|!/i.test(x.d + x.t) && x.d !== '>' && (x.d === '!' || /^error/i.test(x.t)) ? 'e' : '' }, (x.d === '>' ? '> ' : '') + x.t))); if (end) l.scrollTop = 1e9; }
+function drawLog() { const l = V.log; if (!l || !l.isConnected) return; const end = l.scrollHeight - l.scrollTop - l.clientHeight < 40; l.replaceChildren(...S.log.map(x => h('div', { class: x.d === '>' ? 'o' : /error|!/i.test(x.d + x.t) && x.d !== '>' && (x.d === '!' || /^error/i.test(x.t)) ? 'e' : '' }, x.d === '!' ? x.t : raw((x.d === '>' ? '> ' : '') + x.t)))); if (end) l.scrollTop = 1e9; }
 function pageControl() {
   const std = !!S.st?.std;
   const T = tempsBlock(''), idle = [], live = [], I = b => (idle.push(b), b), L = b => (live.push(b), b);
@@ -353,16 +366,16 @@ function pageControl() {
   const jog = (n, a, s) => I(h('button', { class: 'btn', 'aria-label': `${a} 軸移動 ${s > 0 ? '正' : '負'}向`, onclick: e => act('jog', { axis: a, mm: s * (a === 'Z' ? Math.min(S.step, 10) : S.step) }, e.currentTarget) }, n));
   const seg = h('div', { class: 'seg', role: 'group', 'aria-label': '每次移動距離' }, [1, 10, 50].map(v => h('button', { 'aria-pressed': String(S.step === v), onclick: e => { S.step = v; [...seg.children].forEach(c => c.setAttribute('aria-pressed', String(c === e.currentTarget))); } }, v + ' mm')));
   const mat = h('select', { id: 'mat', onchange: () => { store.set('mat', mat.value); label(); } }, Object.keys(MATS).map(k => h('option', { value: k }, k))), M = () => MATS[mat.value]; mat.value = store.get('mat') || 'PLA'; if (mat.selectedIndex < 0) mat.value = 'PLA';
-  const pre = I(B('', 'temp', () => ({ ...M() }))), label = () => { pre.textContent = `預熱到 ${M().nozzle}° / ${M().bed}°`; }; label();
+  const pre = I(B('', 'temp', () => ({ nozzle: M().nozzle, bed: M().bed }))), label = () => { put(pre, `預熱到 ${M().nozzle}° / ${M().bed}°`); }; label();
   const cmd = h('input', { 'aria-label': 'G-code 指令', placeholder: '例如 M503', autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false', maxlength: 75 }); V.log = h('div', { class: 'log', tabindex: 0, 'aria-label': '印表機訊息' });
   V.main.append(h('div', { class: 'page', style: 'max-width:1100px' }, h('h2', {}, '控制'), h('div', { class: 'cols', id: 'ctl' },
-    h('section', {}, T.el, h('div', { class: 'row', style: 'margin-top:14px;flex-wrap:nowrap' }, nz, bd, h('button', { class: 'btn main', onclick: e => { const a = {}; if (nz.value !== '') a.nozzle = +nz.value; if (bd.value !== '') a.bed = +bd.value; act('temp', a, e.currentTarget); } }, '設定')), h('div', { class: 'row', style: 'margin-top:10px' }, h('label', { for: 'mat', class: 'inline' }, '材料'), mat, pre, I(B('關閉加熱', 'temp', { nozzle: 0, bed: 0 }))), h('p', { class: 'hint' }, `${std ? '用完記得關閉加熱。' : '選的材料也會用在下面的進料和退料。噴頭熱著放 15 分鐘沒擠料，印表機會自己關掉加熱；只加熱熱床時不會。'}`)),
+    h('section', {}, T.el, h('div', { class: 'row', style: 'margin-top:14px;flex-wrap:nowrap' }, nz, bd, h('button', { class: 'btn main', onclick: e => { const a = {}; if (nz.value !== '') a.nozzle = +nz.value; if (bd.value !== '') a.bed = +bd.value; act('temp', a, e.currentTarget); } }, '套用')), h('div', { class: 'row', style: 'margin-top:10px' }, h('label', { for: 'mat', class: 'inline' }, '材料'), mat, pre, I(B('關閉加熱', 'temp', { nozzle: 0, bed: 0 }))), h('p', { class: 'hint' }, `${std ? '用完記得關閉加熱。' : '選的材料也會用在下面的進料和退料。噴頭熱著放 15 分鐘沒擠料，印表機會自己關掉加熱；只加熱熱床時不會。'}`)),
     h('section', {}, h('h3', { style: 'margin-top:0' }, '列印中微調'), sp.el, fl.el, fan.el, h('div', { class: 'row', style: 'margin-top:12px' }, h('span', { style: 'font-weight:600' }, '噴頭高度'), L(B('降低 0.05', 'babystep', { z: -.05 })), L(B('抬高 0.05', 'babystep', { z: .05 }))), h('p', { class: 'hint' }, '第一層黏不住就降低，刮到床面就抬高。每次只動 0.05 mm，看一下效果再按。')),
     h('section', {}, h('h3', {}, '移動'), h('div', { class: 'row', style: 'margin-bottom:12px' }, seg), h('div', { class: 'row', style: 'align-items:start;gap:26px' }, h('div', { class: 'pad' }, h('span'), jog('後', 'Y', 1), h('span'), jog('左', 'X', -1), I(B('歸零', 'home', { axes: '' })), jog('右', 'X', 1), h('span'), jog('前', 'Y', -1), h('span')), h('div', { class: 'pad', style: 'grid-template-columns:84px' }, jog('Z 上升', 'Z', 1), jog('Z 下降', 'Z', -1), I(B('放鬆馬達', 'motors_off', {})))),
       h('div', { class: 'row', style: 'margin-top:14px' }, I(B('進料 10 mm', 'jog', { axis: 'E', mm: 10 })), I(B('退料 10 mm', 'jog', { axis: 'E', mm: -10 })), !std && I(B('加熱並進料', 'fil_load', () => ({ temp: M().nozzle }))), !std && I(B('加熱並退料', 'fil_unload', () => ({ temp: M().nozzle })))), h('p', { class: 'hint' }, `按 10 mm 的按鈕前，噴頭要先加熱到 170° 以上。${std ? '' : '加熱並進料、退料會照上面選的材料自動加熱，完成後記得關閉加熱。'}`)),
     h('section', {}, h('h3', {}, '印表機訊息'), V.log, h('form', { class: 'send', onsubmit: e => { e.preventDefault(); if (cmd.value.trim()) act2(cmd.value.trim()); cmd.value = ''; } }, cmd, h('button', { class: 'btn' }, '送出'))))));
   const act2 = async l => { try { await api('cmd', { op: 'gcode', line: l, job: S.st && S.st.job_id }); } catch (e) { if (!e.quiet) toast(e.message, true); } poll(); };
-  V.update = () => { const s = S.st, ok = s && s.ready && !s.halted && !s.upload && !s.filament && !s.bed && !(s.pid && s.pid.state === 'running'); idle.forEach(b => b.disabled = !(ok && !active())); live.forEach(b => b.disabled = !(ok && active())); if (s) { sp.set(s.feed); fl.set(s.flow); } T.update(); };
+  V.update = () => { const s = S.st, ok = s && s.ready && !locked(s) && !s.halted && !s.upload && !s.filament && !s.bed && !(s.pid && s.pid.state === 'running'); idle.forEach(b => b.disabled = !(ok && !active())); live.forEach(b => b.disabled = !(ok && active())); if (s) { sp.set(s.feed); fl.set(s.flow); } T.update(); };
   drawLog(); V.log.scrollTop = 1e9; poll();
 }
 
@@ -371,7 +384,7 @@ function pageCalib() {
   const std = !!S.st?.std;
   const B = (n, op, a, c = '') => h('button', { class: 'btn ' + c, onclick: e => act(op, a, e.currentTarget) }, n), idle = [], I = b => (idle.push(b), b);
   const go2 = (n, title, text, op) => I(h('button', { class: 'btn', onclick: async e => { const b = e.currentTarget; if (await ask(title, text, '開始', 'main')) act(op, {}, b); } }, n));
-  const steps = [], step = (m, op) => { const b = B((m < 0 ? '降 ' : '升 ') + Math.abs(m), op, { mm: m }); steps.push([b, m]); return b; };
+  const steps = [], step = (m, op) => { const b = B(m < 0 ? `降 ${-m}` : `升 ${m}`, op, { mm: m }); steps.push([b, m]); return b; };
   // 四角
   const spots = [['lb', '左後', 1, 1], ['rb', '右後', 3, 1], ['c', '中央', 2, 2], ['r', '右側', 3, 2], ['lf', '左前', 1, 3], ['rf', '右前', 3, 3]];
   const tram0 = h('div', { class: 'row' }, go2('開始調整', '開始調整床面旋鈕？', '印表機會先歸零，再用感測器量床面中央。請清空床面，準備一張 A4 紙，並且人在印表機旁邊。', 'tram_start')), tram1 = h('div', { hidden: true },
@@ -394,19 +407,21 @@ function pageCalib() {
   } }, h('div', { class: 'cols' }, F.map(([k, n, step, hint]) => { const i = h('input', { type: 'number', id: 't-' + k, step, inputmode: 'decimal' }); In[k] = i; return h('div', {}, h('label', { for: 't-' + k }, n), i, hint && h('p', { class: 'hint' }, hint)); })),
     h('div', { class: 'cols', style: 'margin-top:14px' }, box('runout', '線材用完時自動暫停', '需要線材感測器。沒裝卻一直誤報時可以關閉。'), box('plr', '斷電後可以接著印', '每一層都會寫 SD 卡記錄進度。斷電太久半成品可能已經鬆脫。')), h('div', { class: 'row', style: 'margin-top:18px' }, sv, re));
   async function load() {
-    note.hidden = false; note.textContent = '正在讀取印表機的設定…'; re.disabled = true;
-    try { old = await api('tune'); zo.textContent = old.z_offset == null ? '' : '目前是 ' + old.z_offset.toFixed(2) + ' mm。'; for (const [k] of F) { In[k].value = old[k] ?? ''; In[k].disabled = old[k] == null; } for (const k in C) { C[k].checked = !!old[k]; C[k].disabled = old[k] == null; } form.hidden = false; note.hidden = true; }
+    note.hidden = false; if (S.st && S.st.wiz) { form.hidden = true; return put(note, '校正測試結束後才能看，現在可能是測試用的數值。'); }
+    put(note, '正在讀取印表機的設定…'); re.disabled = true;
+    try { old = await api('tune'); put(zo, old.z_offset == null ? '' : `目前是 ${old.z_offset.toFixed(2)} mm。`); for (const [k] of F) { In[k].value = old[k] ?? ''; In[k].disabled = old[k] == null; } for (const k in C) { C[k].checked = !!old[k]; C[k].disabled = old[k] == null; } form.hidden = false; note.hidden = true; }
     catch (e) { if (!e.quiet) { old = null; form.hidden = true; note.replaceChildren(e.message + '。', h('button', { class: 'btn text', onclick: load }, '再讀一次')); } } re.disabled = false;
   }
+  const W = wizard();
   const page = h('div', { class: 'page calib' }, h('h2', {}, '校正'), h('p', { class: 'dim' }, std ? '剛換噴頭或第一層印不好時做一次。' : '剛換韌體、換噴頭或第一層印不好時，由上往下做一次。調過旋鈕的話，要再做一次噴頭高度，它會一起重新調平。'),
     std ? h('p', { class: 'hint' }, '噴頭高度和床面旋鈕的引導校正需要 PrintFerry 強化版韌體，這台請用印表機螢幕上的功能。') : [h('h3', {}, '噴頭高度（Z 偏移）'), h('p', {}, '決定第一層壓得多緊。'), zo, z0, z1,
     h('h3', {}, '床面旋鈕'), h('p', {}, '讓床面四周和噴頭的距離差不多。'), tram0, tram1],
     h('h3', {}, '自動調平'), h('p', {}, '需要調平感測器。量測床面後，列印時會自動補償高低差。'), h('div', { class: 'row' }, go2('開始自動調平', '開始自動調平？', '印表機會歸零並量測床面，成功後會自動存檔。請先清空床面。', 'level')),
     h('h3', {}, '噴頭溫度（PID）'), h('p', {}, '讓噴頭溫度更穩。噴頭要先降到 60° 以下，約 5 分鐘。噴頭會加熱到高溫，請留在印表機旁邊。'), p0, p1,
-    h('h3', {}, '印表機參數'), note, form); V.main.append(page);
+    W.el, h('h3', {}, '印表機參數'), note, form); V.main.append(page);
   V.update = () => {
-    const s = S.st || {}, bed = s.bed && s.bed.mode, run = s.pid && s.pid.state === 'running', ok = s.ready && !s.halted && !s.upload && !s.filament && !bed && !run && !active();
-    idle.forEach(b => b.disabled = !ok); sv.disabled = !ok;
+    const s = S.st || {}, bed = s.bed && s.bed.mode, run = s.pid && s.pid.state === 'running', ok = s.ready && !locked(s) && !s.halted && !s.upload && !s.filament && !bed && !run && !active();
+    idle.forEach(b => b.disabled = !ok || !!s.wiz); sv.disabled = !ok || !!s.wiz; if (W.update(s, ok)) load();
     tram0.hidden = bed === 'tram'; tram1.hidden = bed !== 'tram'; z0.hidden = bed === 'zcal'; z1.hidden = bed !== 'zcal';
     if (was === 'zcal' && !bed) load(); was = bed;
     if (bed === 'zcal') { zv.textContent = s.bed.z.toFixed(2) + ' mm'; save.disabled = S.moving || s.bed.z > s.bed.coarse; }
@@ -414,24 +429,62 @@ function pageCalib() {
     if (bed) steps.forEach(([b, m]) => { b.disabled = S.moving || m < 0 && (bed === 'tram' && s.bed.z + m < -.001 || m < (bed === 'tram' ? -.201 : -.101) && s.bed.z + m < s.bed.coarse - .001); });
     const k = JSON.stringify(s.pid || 0); if (k === pk) return; pk = k; p0.hidden = !!s.pid; p1.hidden = !s.pid; if (!s.pid) return;
     const p = s.pid; pr.hidden = !run; pr.value = p.cycle + .3;
-    pm.textContent = run ? (p.cycle ? `正在校正，第 ${Math.min(p.cycle + 1, p.cycles)} 輪，共 ${p.cycles} 輪` : `正在加熱到 ${p.temp}°`) : p.state === 'done' ? `校正完成：P ${p.p}、I ${p.i}、D ${p.d}。已經生效，儲存後關機也會保留。` : `校正沒有完成：${p.why}。原本的設定沒有改變。`;
+    put(pm, run ? (p.cycle ? `正在校正，第 ${Math.min(p.cycle + 1, p.cycles)} 輪，共 ${p.cycles} 輪` : `正在加熱到 ${p.temp}°`) : p.state === 'done' ? `校正完成：P ${p.p}、I ${p.i}、D ${p.d}。已經生效，儲存後關機也會保留。` : `校正沒有完成：${p.why}。原本的設定沒有改變。`);
     prow.replaceChildren(...(run ? [B('取消', 'pid_cancel', {})] : p.state === 'done' ? [h('button', { class: 'btn main', onclick: async e => { if (await act('save', {}, e.currentTarget)) act('pid_clear'); } }, '儲存到印表機'), B('重新校正', 'pid_clear', {})] : [B('知道了', 'pid_clear', {})]));
   };
   load();
+}
+
+// 校正精靈：印一個測試件，照著實物選最漂亮的一段。選單的排列和印出來的一樣，由下往上數
+function wizard() {
+  const el = h('section', { class: 'wiz' }), sel = {}; let k = null, had = false, ok = false, btns = [];
+  const run = (kind, extra = {}) => { const p = { kind, nozzle: +store.get('wn') || 210, bed: store.get('wb') === null ? 55 : +store.get('wb'), fan: +(store.get('wf') ?? 100), bowden: store.get('wd') === '1', ...extra }; return p; };
+  const start = async (b, kind, extra) => { const la = kind === 'advance'; if (await ask(la ? '開始印測試線？' : '開始印測試塔？', la ? '會印 13 條有編號的線，大約 5 分鐘，用不到 1 g 線材。請先清空床面。' : '會印一座空心的方塔，大約 25 分鐘，用約 10 g 線材。請先清空床面，並確認加熱溫度適合現在的線材。', '開始列印', 'main') && await act('wiz_start', run(kind, extra), b)) go('job'); };
+  const go1 = (n, kind, extra, c = '') => { const b = h('button', { class: 'btn ' + c, onclick: () => start(b, kind, extra) }, n); btns.push(b); return b; };
+  function intro() {
+    const mat = h('select', { id: 'wm', onchange: () => { const m = MATS[mat.value]; nz.value = m.nozzle; bd.value = m.bed; store.set('wf', m.fan); keep(); } }, Object.keys(MATS).map(m => h('option', { value: m }, m))), keep = () => { store.set('wm', mat.value); store.set('wn', nz.value); store.set('wb', bd.value); store.set('wd', ex.value === 'b' ? '1' : '0'); };
+    mat.value = store.get('wm') || 'PLA'; if (mat.selectedIndex < 0) mat.value = 'PLA'; const p = run('');
+    const nz = h('input', { id: 'wn', type: 'number', min: 180, max: S.st?.limits?.[0] ?? 250, value: p.nozzle, inputmode: 'numeric', onchange: () => keep() }), bd = h('input', { id: 'wb', type: 'number', min: 0, max: S.st?.limits?.[1] ?? 110, value: p.bed, inputmode: 'numeric', onchange: () => keep() });
+    const ex = h('select', { id: 'wd', onchange: () => keep() }, h('option', { value: 'd' }, '近端（在噴頭上）'), h('option', { value: 'b' }, '遠端（有長管）')); ex.value = p.bowden ? 'b' : 'd';
+    const F = (id, n, i) => h('div', {}, h('label', { for: id }, n), i);
+    return [h('p', {}, '印一個測試件，看哪一段最漂亮，選了就存進印表機。印完會先還原原本的設定，沒選就什麼都不會改。'), h('div', { class: 'wset' }, F('wm', '材料', mat), F('wn', '噴頭 °C', nz), F('wb', '熱床 °C', bd), F('wd', '擠出機', ex)),
+      h('div', { class: 'cols' }, h('div', {}, h('h4', {}, '1. 轉角旁的波紋'), h('p', { class: 'hint' }, '共振補償。先做這個。'), h('div', { class: 'row' }, go1('印測試塔', 'shaper'))), h('div', {}, h('h4', {}, '2. 轉角鼓起或缺料'), h('p', { class: 'hint' }, '線性擠出。換不同材料時要重做。'), h('div', { class: 'row' }, go1('印測試線', 'advance'))))];
+  }
+  function choose(w) {
+    const la = w.kind === 'advance', n = w.vals.length, val = v => la ? v.toFixed(3) : v.toFixed(1) + ' Hz', sides = la ? ['k'] : ['x', 'y'], cells = [];
+    const paint = () => { cells.forEach(([b, a, i]) => b.setAttribute('aria-pressed', String(sel[a] === i))); const got = sides.filter(a => sel[a] != null);
+      sum.replaceChildren(...got.map(a => h('p', {}, h('b', {}, a === 'k' ? 'K' : a.toUpperCase()), raw(` ${val(w.old[a === 'y' ? 1 : 0])} → ${val(w.vals[sel[a]])}`)))); save.disabled = !ok || !got.length;
+      const at = got.map(a => sel[a]), lo = w.vals[Math.max(0, Math.min(...at) - 1)], hi = w.vals[Math.min(n - 1, Math.max(...at) + 1)]; fine.hidden = !got.length || (la ? hi - lo < .012 : hi < lo * 1.15) || (Math.min(...at) - 1 <= 0 && Math.max(...at) + 1 >= n - 1); fine.onclick = () => start(fine, w.kind, { lo, hi }); };
+    const cell = (a, i) => { const b = h('button', { 'aria-pressed': 'false', 'aria-label': la ? `第 ${i + 1} 條，K ${w.vals[i].toFixed(3)}` : `${a.toUpperCase()} 軸第 ${i + 1} 段，${val(w.vals[i])}`, onclick: () => { sel[a] = sel[a] === i ? null : i; paint(); } }, h('b', {}, i + 1), h('span', { class: 'num' }, val(w.vals[i]))); cells.push([b, a, i]); return b; };
+    const sum = h('div', { class: 'wsum' }), save = h('button', { class: 'btn main', onclick: () => { const a = { id: w.id }; for (const x of sides) if (sel[x] != null) a[x] = sel[x]; act('wiz_pick', a, save); } }, '存進印表機'), fine = h('button', { class: 'btn' }, '在這附近再印一次，分得更細'), drop = h('button', { class: 'btn text', onclick: async () => { if (await ask('不選就結束？', '印表機的設定不會改變，測試件的編號也不會留著。', '結束', 'main')) act('wiz_cancel', { id: w.id }, drop); } }, '不選，結束'); btns.push(fine);
+    paint();
+    return [w.unsure && h('p', { class: 'bad' }, '不確定測試件有沒有印完。看一下實物，沒印完就按「不選，結束」再重印。'),
+      h('p', {}, la ? '找整條粗細最均勻的線：中間加速和減速的地方沒有變粗，也沒有斷開。' : '每一段用不同的頻率，分段處有一圈凹槽。看直角後面的波紋，哪一段最平就選哪一段。'),
+      h('div', { class: 'wpick' }, h('div', {}, !la && h('div', { class: 'whead' }, h('span', {}, '右側面 → X'), h('span', {}, '背面 → Y')), h('div', { class: la ? 'lines' : 'tower', role: 'group', 'aria-label': la ? '測試線，由下往上數' : '測試塔，由下往上數' }, [...Array(n).keys()].reverse().map(i => h('div', {}, sides.map(a => cell(a, i))))), h('p', { class: 'hint' }, la ? '最下面是靠近你的第 1 條。' : '最下面是第 1 段。切掉一角的是左前方。兩面可以只選一面。')), h('div', {}, sum, h('div', { class: 'row' }, save, fine), h('div', { class: 'row' }, drop)))].filter(Boolean);
+  }
+  return { el, update(s, idle) {
+    const w = s.wiz, key = w ? JSON.stringify(w) : '-'; ok = idle;
+    const saved = had && !w; had = !!w;
+    if (key !== k) { k = key; btns = []; for (const a in sel) delete sel[a];
+      el.replaceChildren(h('h3', {}, '讓轉角更漂亮（校正精靈）'), ...(!w ? intro() : w.state === 'choose' ? choose(w) : [h('p', {}, w.state === 'restore' ? '測試件結束了，正在還原原本的設定…' : '正在印測試件。印完之後回到這裡選結果。')])); }
+    btns.forEach(b => b.disabled = !ok); const m = el.querySelector('.wsum + .row .main'); if (m) m.disabled = !ok || !el.querySelector('[aria-pressed=true]');
+    return saved;
+  } };
 }
 
 // ---------------------------------------------------------------- 紀錄頁
 async function pageHistory() {
   const list = h('ul', { class: 'list plain' }), sum = h('p', { class: 'dim' }, '讀取中…'), total = h('p'), svc = h('p'), bs = []; let busy = false;
   const done = h('button', { class: 'btn', onclick: async () => { if (await ask('已經保養好了？', '保養計時會從 0 重新開始，列印紀錄和累計時間不受影響。', '已保養', 'main') && await act('serviced', {}, done)) stats(); } }, '已保養，重新計時');
-  const stats = async () => { const t = await api('stats'); total.textContent = t.jobs ? `這塊板子累計印了 ${mins(t.secs / 60)}，${t.jobs} 次${t.grams >= 1 ? `，用掉約 ${Math.round(t.grams)} g 線材` : ''}。` : '還沒有累計資料。'; const H = Math.floor(t.svc_secs / 3600); svc.textContent = `${t.svc_at ? '上次保養' : '開始使用'}到現在印了 ${H} 小時。${H >= 100 ? '該檢查皮帶鬆緊、替光軸上油、清潔噴頭了。' : '大約每 100 小時檢查一次皮帶、光軸和噴頭。'}`; svc.className = H >= 100 ? 'bad' : 'dim'; };
+  const stats = async () => { const t = await api('stats'); put(total, t.jobs ? `這塊板子累計印了 ${mins(t.secs / 60)}，${t.jobs} 次${t.grams >= 1 ? `，用掉約 ${Math.round(t.grams)} g 線材` : ''}。` : '還沒有累計資料。'); const H = Math.floor(t.svc_secs / 3600); put(svc, `${t.svc_at ? '上次保養' : '開始使用'}到現在印了 ${H} 小時。${H >= 100 ? '該檢查皮帶鬆緊、替光軸上油、清潔噴頭了。' : '大約每 100 小時檢查一次皮帶、光軸和噴頭。'}`); svc.className = H >= 100 ? 'bad' : 'dim'; put(left, t.spool < 0 ? '換上一捲線材時記下重量，之後會自動扣掉用量，不夠印時會提醒你。' : `這捲大約還剩 ${Math.round(t.spool)} g。換一捲或秤過重量時再記一次。`); sx.hidden = t.spool < 0; };
+  const left = h('p'), gi = h('input', { id: 'sg', type: 'number', min: 1, max: 20000, value: 1000, inputmode: 'numeric' }), setg = async (g, b) => { if (await act('spool', { grams: g }, b)) stats(); }, sb = h('button', { class: 'btn', onclick: () => gi.value !== '' && setg(+gi.value, sb) }, '記下重量'), sx = h('button', { class: 'btn text', onclick: () => setg(-1, sx) }, '不再記錄');
   V.update = () => { const ok = idleNow() && !busy; bs.forEach(b => { b.disabled = !ok; }); };
-  V.main.append(h('div', { class: 'page' }, h('h2', {}, '列印紀錄'), total, svc, h('div', { class: 'row', style: 'margin:12px 0 26px' }, done), sum, list));
+  V.main.append(h('div', { class: 'page' }, h('h2', {}, '列印紀錄'), total, svc, h('div', { class: 'row', style: 'margin:12px 0 26px' }, done), h('h3', {}, '線材'), left, h('div', { class: 'row end spool' }, h('div', {}, h('label', { for: 'sg' }, '線材淨重（g）'), gi), sb, sx), h('h3', {}, '最近的列印'), sum, list));
   try {
     await stats();
-    const r = await api('history'), ok = r.filter(x => x.ok); sum.textContent = r.length ? `最近 ${r.length} 次，成功 ${ok.length} 次，共印了 ${mins(r.reduce((a, x) => a + x.secs, 0) / 60)}。` : '還沒有列印紀錄。印完第一件後會出現在這裡。'; sum.style.marginBottom = '18px';
-    list.replaceChildren(...r.map(x => h('li', {}, h('div', {}, h('div', { class: 'n' }, base(x.name) || '未知檔案'), h('div', { class: 'dim small num' }, [x.at && new Date(x.at * 1000).toLocaleString('zh-TW', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }), mins(x.secs / 60), x.ok && x.grams > 0 && x.grams.toFixed(1) + ' g', x.cancelled > 0 && `中途停止 ${x.cancelled} 個零件`].filter(Boolean).join('，'))), h('div', { class: 'row' }, h('span', { class: x.ok ? 'good' : 'bad' }, x.ok ? '完成' : x.why || '沒有印完'), x.file && x.size > 0 && (() => { const b = h('button', { class: 'btn', onclick: async () => { busy = true; await startFile(x, b); busy = false; refresh(); } }, '再印一次'); bs.push(b); return b; })())))); refresh();
-  } catch (e) { if (!e.quiet) sum.textContent = e.message; }
+    const r = await api('history'), ok = r.filter(x => x.ok); put(sum, r.length ? `最近 ${r.length} 次，成功 ${ok.length} 次，共印了 ${mins(r.reduce((a, x) => a + x.secs, 0) / 60)}。` : '還沒有列印紀錄。印完第一件後會出現在這裡。'); sum.style.marginBottom = '18px';
+    list.replaceChildren(...r.map(x => h('li', {}, h('div', {}, h('div', { class: 'n' }, x.name ? raw(base(x.name)) : '未知檔案'), h('div', { class: 'dim small num' }, join(x.at && new Date(x.at * 1000).toLocaleString(LANG === 'en' ? 'en-GB' : 'zh-TW', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }), mins(x.secs / 60), x.ok && x.grams > 0 && x.grams.toFixed(1) + ' g', x.cancelled > 0 && `中途停止 ${x.cancelled} 個零件`))), h('div', { class: 'row' }, h('span', { class: x.ok ? 'good' : 'bad' }, x.ok ? '完成' : x.why || '沒有印完'), x.file && x.size > 0 && (() => { const b = h('button', { class: 'btn', onclick: async () => { busy = true; await startFile(x, b); busy = false; refresh(); } }, '再印一次'); bs.push(b); return b; })())))); refresh();
+  } catch (e) { if (!e.quiet) put(sum, e.message); }
 }
 
 // ---------------------------------------------------------------- 設定頁
@@ -446,35 +499,37 @@ async function pageSettings() {
   const on = h('input', { type: 'checkbox' }); on.checked = s.mqtt_on;
   const mh = F('MQTT 伺服器位址', { name: 'mh', value: s.mqtt_host, placeholder: '192.168.1.10' }, '通常就是 Home Assistant 的 IP。HA 要先安裝 Mosquitto broker。'), mp = F('連接埠', { name: 'mp', type: 'number', value: s.mqtt_port }), mu = F('帳號', { name: 'mu', value: s.mqtt_user }), mw = F('密碼', { name: 'mw', type: 'password', placeholder: s.mqtt_has_pass ? '已儲存，不改就留空' : '' });
   const non = h('input', { type: 'checkbox' }); non.checked = s.ntfy_on;
-  const ntv = v => { nt.textContent = v || '儲存後會自動產生'; }, nt = h('div', { class: 'key' }), ns = F('通知伺服器', { name: 'ns', value: s.ntfy_server, inputmode: 'url' }, '一般不用改。自己架 ntfy 的話填自己的網址。'); ntv(s.ntfy_topic);
+  const ntv = v => { put(nt, v || '儲存後會自動產生'); }, nt = h('div', { class: 'key' }), ns = F('通知伺服器', { name: 'ns', value: s.ntfy_server, inputmode: 'url' }, '一般不用改。自己架 ntfy 的話填自己的網址。'); ntv(s.ntfy_topic);
   const nsave = async (b, body) => { await save(b, body, async () => { ntv((await api('settings')).ntfy_topic); }); };
-  const sdr = h('p', { role: 'status' }), sdb = btn('測試 SD 卡', async b => { if (!await ask('測試 SD 卡？', '會在印表機的卡片寫入 4 MB 的暫存檔，讀回來核對後刪除。通常不到一分鐘，期間不要拔卡或關機。第一次請用不重要的卡片。', '開始測試', 'main')) return; b.disabled = true; sdr.className = 'dim'; sdr.textContent = '正在寫入並核對，請稍等…'; try { const r = await api('cmd', { op: 'sdtest' }); sdr.className = 'good'; sdr.textContent = r.msg + '。'; } catch (e) { if (!e.quiet) { sdr.className = 'bad'; sdr.textContent = e.message + '。'; } } b.disabled = false; });
+  const oo = h('input', { type: 'checkbox' }); oo.checked = s.off_on; const ou = F('關閉插座的網址', { name: 'ou', value: s.off_url, inputmode: 'url', placeholder: 'http://192.168.1.50/relay/0?turn=off' }, '照你的插座填，把 IP 換成插座的。Shelly：http://IP/relay/0?turn=off。Tasmota：http://IP/cm?cmnd=Power%20Off。Home Assistant：自動化的 webhook 網址。');
+  const sdr = h('p', { role: 'status' }), sdb = btn('測試 SD 卡', async b => { if (!await ask('測試 SD 卡？', '會在印表機的卡片寫入 4 MB 的暫存檔，讀回來核對後刪除。通常不到一分鐘，期間不要拔卡或關機。第一次請用不重要的卡片。', '開始測試', 'main')) return; b.disabled = true; sdr.className = 'dim'; put(sdr, '正在寫入並核對，請稍等…'); try { const r = await api('cmd', { op: 'sdtest' }); sdr.className = 'good'; put(sdr, r.msg + '。'); } catch (e) { if (!e.quiet) { sdr.className = 'bad'; put(sdr, e.message + '。'); } } b.disabled = false; });
   const w = wifiPicker(), wp = F('WiFi 密碼', { name: 'wp', type: 'password' }), wc = F('目前的管理密碼', { name: 'wc', type: 'password' }), pc = F('目前的管理密碼', { name: 'pc', type: 'password', autocomplete: 'current-password' }), pn = F('新密碼', { name: 'pn', type: 'password', autocomplete: 'new-password', minlength: 8 }, '至少 8 個字元。其他裝置會被登出。');
   const key = h('div', { class: 'key' }, s.api_key), bar = h('progress', { max: 1, value: 0, hidden: true, 'aria-label': '更新進度' }), det = (n, ...k) => h('details', {}, h('summary', { style: 'cursor:pointer;min-height:44px;padding:10px 0;font-weight:600' }, n), ...k);
-  const upd = btn('選擇更新檔', () => { const i = h('input', { type: 'file', accept: '.bin', onchange: async () => { const f = i.files[0]; if (!f || !await ask('更新PrintFerry？', `${f.name}。更新約一分鐘，期間請不要拔電。新版無法啟動時會自動退回舊版。`, '開始更新', 'main')) return; const x = new XMLHttpRequest(); upd.disabled = true; bar.hidden = false; x.open('POST', '/api/ota'); x.setRequestHeader('X-XLB', '1'); x.upload.onprogress = e => { bar.value = e.loaded / e.total; }; const done = (m, b) => { upd.disabled = false; bar.hidden = true; toast(m, b); }; x.onload = () => { let j = {}; try { j = JSON.parse(x.responseText); } catch (e) { } done(j.msg || '更新沒有成功', x.status !== 200); }; x.onerror = () => done('傳輸中斷，沒有更新', true); x.send(f); } }); i.click(); });
+  const upd = btn('選擇更新檔', () => { const i = h('input', { type: 'file', accept: '.bin', onchange: async () => { const f = i.files[0]; if (!f || !await ask('更新 PrintFerry？', `${f.name}。更新約一分鐘，期間請不要拔電。新版無法啟動時會自動退回舊版。`, '開始更新', 'main')) return; const x = new XMLHttpRequest(); upd.disabled = true; bar.hidden = false; x.open('POST', '/api/ota'); x.setRequestHeader('X-XLB', '1'); x.upload.onprogress = e => { bar.value = e.loaded / e.total; }; const done = (m, b) => { upd.disabled = false; bar.hidden = true; toast(m, b); }; x.onload = () => { let j = {}; try { j = JSON.parse(x.responseText); } catch (e) { } done(j.msg || '更新沒有成功', x.status !== 200); }; x.onerror = () => done('傳輸中斷，沒有更新', true); x.send(f); } }); i.click(); });
   const lvl = s.net.rssi > -60 ? '很好' : s.net.rssi > -72 ? '普通' : '偏弱，傳檔會比較慢';
   page.append(...[
     h('h3', {}, 'OrcaSlicer 連線'), h('p', {}, '在 OrcaSlicer 的印表機旁按 WiFi 圖示，類型選 OctoPrint，再填這兩項：'), h('div', { class: 'cols' }, h('div', {}, h('label', {}, '主機名稱、IP 或 URL'), h('div', { class: 'key' }, s.net.ip)), h('div', {}, h('label', {}, 'API 金鑰'), key)),
     end([btn('複製金鑰', () => { const r = document.createRange(); r.selectNodeContents(key); const g = getSelection(); g.removeAllRanges(); g.addRange(r); toast(document.execCommand('copy') ? '已複製' : '請手動複製已選取的文字'); }), btn('換一組金鑰', async b => { if (await ask('換一組 API 金鑰？', '舊的金鑰會立刻失效，OrcaSlicer 要改填新的。', '更換')) save(b, { new_api_key: true }, async () => { key.textContent = (await api('settings')).api_key; }); }, 'text')].flat().reduce((r, b) => (r.append(b), r), h('span', { class: 'row' }))),
-    h('h3', {}, '一般'), nm.el, cam.el, end(btn('儲存', b => save(b, { name: nm.i.value, camera: cam.i.value.trim() }, () => { S.name = nm.i.value; S.camera = cam.i.value.trim(); V.brand.textContent = S.name; }), 'main')),
+    h('h3', {}, '一般'), h('label', { for: 'f-lang' }, '語言'), (() => { const l = langPick(async v => { try { await api('settings', { lang: v }); } catch (e) { } }); l.id = 'f-lang'; return l; })(), h('p', { class: 'hint' }, '手機通知和 Home Assistant 也會用這個語言。'), nm.el, cam.el, end(btn('儲存', b => save(b, { name: nm.i.value, camera: cam.i.value.trim() }, () => { S.name = nm.i.value; S.camera = cam.i.value.trim(); V.brand.textContent = S.name; }), 'main')),
     h('h3', {}, '印表機'), h('p', {}, S.st && S.st.std ? '目前是標準模式：印表機用一般的 Marlin 韌體。可以傳檔、列印、暫停、停止和監控；檔案經序列埠寫進卡片，比較慢。' : S.st && S.st.ready ? '目前是強化模式：印表機用 PrintFerry 強化版韌體，全部功能都可以用。' : '還沒連上印表機。'), h('div', { class: 'cols' }, bx.el, by.el, nm2.el, bm.el, bd.el),
     end(btn('儲存', b => save(b, { bed_x: +bx.i.value, bed_y: +by.i.value, nozzle_max: +nm2.i.value, bed_max: +bm.i.value, baud: +bd.i.value }, poll), 'main')),
     h('h3', {}, '手機通知'), h('p', {}, '印完、沒印完、線材用完或印表機停機時，手機會收到通知。手機先安裝免費的 ntfy App，按「＋」訂閱下面的主題。'), h('label', { class: 'check' }, non, '傳通知到手機'),
     h('label', {}, '訂閱主題'), nt, h('p', { class: 'hint' }, '通知會經過 ntfy.sh（或你自己填的伺服器），內容包含檔名。知道主題的人就看得到通知，請不要公開。'), det('通知伺服器', ns.el),
     h('div', { class: 'row', style: 'margin-top:16px' }, btn('儲存', b => nsave(b, { ntfy_on: non.checked, ntfy_server: ns.i.value.trim() }), 'main'), btn('傳一則測試通知', async b => { b.disabled = true; try { toast((await api('notify/test', {})).msg); } catch (e) { if (!e.quiet) toast(e.message, true); } b.disabled = false; }), btn('換一個主題', async b => { if (await ask('換一個通知主題？', '手機要重新訂閱新的主題，舊的不會再收到通知。', '更換', 'main')) nsave(b, { ntfy_topic: '', ntfy_on: true }).then(() => { non.checked = true; }); }, 'text')),
     !(S.st && S.st.std) && [h('h3', {}, 'SD 卡傳檔測試'), h('p', {}, '確認經過 USB 寫進卡片的資料完全正確，並量出實際速度。換卡片或第一次使用時做一次。'), h('div', { class: 'row', style: 'margin:12px 0' }, sdb), sdr],
+    ...(S.st && S.st.std ? [h('h3', {}, '印完自動關電源'), h('p', {}, '需要 PrintFerry 強化版韌體。一般的 Marlin 沒辦法確保斷電那一刻沒有人剛好開始列印，所以這裡不提供。')] : [h('h3', {}, '印完自動關電源'), h('p', {}, '印表機插在智慧插座上時，印完、噴頭降到 50° 以下，再過 5 分鐘沒有人操作，就會關掉插座。停止或印壞時不會關。斷電前印表機會先停機；萬一插座沒斷電，要重開印表機才能再用。'), h('label', { class: 'check' }, oo, '印完自動關掉插座'), ou.el, h('div', { class: 'row', style: 'margin-top:16px' }, btn('儲存', b => save(b, { off_on: oo.checked, off_url: ou.i.value.trim() }), 'main'), btn('現在關掉插座', async b => { if (await ask('現在關掉插座？', '印表機會先停機再斷電，之後要重開才能用。這塊板子如果是由印表機供電，也會一起關掉。', '關掉插座')) act('off_now', {}, b); }))]),
     h('h3', {}, 'Home Assistant'), h('label', { class: 'check' }, on, '把狀態和按鈕送到 Home Assistant'), mh.el, h('div', { class: 'cols' }, mp.el, mu.el, mw.el), end(btn('儲存', b => save(b, { mqtt_on: on.checked, mqtt_host: mh.i.value.trim(), mqtt_port: +mp.i.value, mqtt_user: mu.i.value, mqtt_pass: mw.i.value }), 'main')),
     h('h3', {}, '網路與安全'), h('p', {}, `已連上「${s.net.ssid || '熱點'}」，訊號${lvl}。`),
     det('換 WiFi', h('label', { for: 'ssid' }, 'WiFi 名稱'), w.ssid, w.list, w.note, wp.el, wc.el, end(btn('切換 WiFi', b => save(b, { ssid: w.ssid.value, wifi_pass: wp.i.value, password: wc.i.value }), 'main'))),
     det('改管理密碼', pc.el, pn.el, end(btn('更改密碼', b => save(b, { password: pc.i.value, new_password: pn.i.value }, () => { pc.i.value = pn.i.value = ''; }), 'main'))),
     h('h3', {}, '這塊板子'), h('p', { class: 'dim' }, `PrintFerry ${s.sys.version}，已開機 ${mins(s.sys.uptime / 60)}。印表機韌體：${(S.st && S.st.firmware) || '還沒讀到'}。`), bar,
-    h('div', { class: 'row', style: 'margin-top:14px' }, upd, btn('重新啟動', async () => { if (await ask('重新啟動PrintFerry？', '只會重開這塊 WiFi 板子，不影響正在進行的列印。', '重新啟動', 'main')) try { toast((await api('restart', {})).msg); } catch (e) { toast(e.message, true); } }), btn('登出', async () => { try { await api('logout', {}); } catch (e) { } stopPoll(); gateLogin(); }, 'text'))].flat().filter(Boolean));
+    h('div', { class: 'row', style: 'margin-top:14px' }, upd, btn('重新啟動', async () => { if (await ask('重新啟動 PrintFerry？', '只會重開這塊 WiFi 板子，不影響正在進行的列印。', '重新啟動', 'main')) try { toast((await api('restart', {})).msg); } catch (e) { if (!e.unsaved) return toast(e.message, true); if (await ask('還有紀錄沒存好', '板子的內部儲存寫不進去。現在重新啟動，最近的列印紀錄、保養和線材用量會遺失。', '還是要重新啟動')) try { toast((await api('restart?force=1', {})).msg); } catch (x) { toast(x.message, true); } } }), btn('登出', async () => { try { await api('logout', {}); } catch (e) { } stopPoll(); gateLogin(); }, 'text'))].flat().filter(Boolean));
   page.querySelectorAll('details')[0].addEventListener('toggle', w.scan, { once: true });
 }
 
 // ---------------------------------------------------------------- 開始
 async function start() {
-  let x; try { x = await api('hello'); } catch (e) { gate(h('h1', {}, '連不到PrintFerry'), h('p', {}, '請確認和它在同一個 WiFi。正在重試…')); return setTimeout(start, 3000); }
+  let x; try { x = await api('hello'); } catch (e) { gate(h('h1', {}, '連不到 PrintFerry'), h('p', {}, '請確認和它在同一個 WiFi。正在重試…')); return setTimeout(start, 3000); }
   S.name = x.name || S.name; document.title = S.name; if (!x.configured) return gateSetup(); if (!x.login) return gateLogin();
   try { S.camera = (await api('settings')).camera; const t = await api('temps'); S.temps = t.points.flatMap(p => Array(t.step).fill(p)).slice(-900); } catch (e) { if (e.quiet) return; }
   shell(); uiReady = true; go('job'); poll(); clearInterval(timer); timer = setInterval(() => { if (!document.hidden) poll(); }, 1000);

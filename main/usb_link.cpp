@@ -82,7 +82,7 @@ static esp_err_t open_port(uint32_t id, cdc_acm_host_open_config_t &c, cdc_acm_d
     default: return ftdi_vcp_open(FTDI_PID_AUTO, 0, &d, h);
   }
 }
-void link_baud(int baud) { if (s_baud.exchange(baud) != baud && s_cdc) s_cdc_lost = true; }      // 換鮑率：重新開啟連線
+void link_baud(int baud) { s_baud = baud; }      // 換鮑率：由 manager_task 比對，不同就重新開啟連線
 
 bool link_send(const char *d, size_t n) {
   xSemaphoreTake(s_cdc_mtx, portMAX_DELAY);
@@ -91,12 +91,15 @@ bool link_send(const char *d, size_t n) {
   return ok;
 }
 
+static std::atomic<int> used{0};                 // 目前這個連線用的鮑率
+bool link_same() { return used == s_baud; }      // 0：沒有連線，也不能開始傳檔
 static void manager_task(void *) {
   for (;;) {
+    if (s_cdc && s_baud != used) s_cdc_lost = true;
     if (s_cdc_lost) {
       xSemaphoreTake(s_cdc_mtx, portMAX_DELAY);
       if (s_cdc) cdc_acm_host_close(s_cdc);
-      s_cdc = nullptr; s_cdc_lost = false;
+      s_cdc = nullptr; s_cdc_lost = false; used = 0;
       xSemaphoreGive(s_cdc_mtx);
       s_pr->disconnected();
       ESP_LOGW(TAG, "印表機斷線");
@@ -111,7 +114,8 @@ static void manager_task(void *) {
       const uint32_t id = s_vid;
       const esp_err_t e = open_port(id, c, &h);
       if (e == ESP_OK) {
-        cdc_acm_line_coding_t lc = {.dwDTERate = (uint32_t)s_baud.load(), .bCharFormat = 0, .bParityType = 0, .bDataBits = 8};
+        const int rate = s_baud;
+        cdc_acm_line_coding_t lc = {.dwDTERate = (uint32_t)rate, .bCharFormat = 0, .bParityType = 0, .bDataBits = 8};
         // 設定沒成功印表機可能不會送資料：關掉重來，不要假裝已連線
         if (cdc_acm_host_line_coding_set(h, &lc) != ESP_OK || (!bridge(id) && !arduino(id) && cdc_acm_host_set_control_line_state(h, true, false) != ESP_OK)) {
           ESP_LOGW(TAG, "序列埠設定失敗，重試");
@@ -120,7 +124,7 @@ static void manager_task(void *) {
           continue;
         }
         xSemaphoreTake(s_cdc_mtx, portMAX_DELAY);
-        s_cdc = h;
+        s_cdc = h; used = rate;
         xSemaphoreGive(s_cdc_mtx);
         s_pr->connected();
         ESP_LOGI(TAG, "印表機已連線");

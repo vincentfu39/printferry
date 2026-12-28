@@ -3,6 +3,7 @@
 #include "platform.h"
 namespace xlb {
 class App;
+bool link_same();                // 目前的連線用的就是設定的鮑率（usb_link.cpp、uart_link.cpp）
 struct EspPlatform : Platform {
   uint64_t ms() override; time_t now() override;
   void random(uint8_t *d, size_t n) override;
@@ -11,12 +12,15 @@ struct EspPlatform : Platform {
   std::string net_json() override; std::string scan_json() override; std::string sys_json() override;
   bool in_setup_ap() override;
   void settings_changed(bool network) override;
+  bool link_settled() override { return !link_dirty && !link_busy && link_same(); }
   void restart() override;
   Push push(const std::string &url, const std::string &json, std::string &err) override;
+  bool reach(const std::string &url, std::string &err) override;
+  Push fetch(const std::string &url, std::string &err) override;
   bool ota_begin(std::string &err) override;
   bool ota_write(const char *d, size_t n, std::string &err) override;
   bool ota_end(bool commit, std::string &err) override;
-  std::atomic<bool> net_dirty{false}, ha_dirty{false}, link_dirty{false};
+  std::atomic<bool> net_dirty{false}, ha_dirty{false}, link_dirty{false}, link_busy{false};
 };
 bool fs_mount();
 // net.cpp

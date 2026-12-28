@@ -8,6 +8,7 @@ namespace xlb {
 
 struct SdPort {                                  // 透過 USB 掛載印表機的 SD 卡
   virtual ~SdPort() = default;
+  virtual bool usable() const { return true; }   // false：這塊板子接不到卡片（UART）
   virtual bool mount(std::string &err) = 0;
   virtual bool unmount() = 0;                    // false：沒有完全放開，不能還給印表機
   virtual std::string path() = 0;                // 例如 "/sd"
@@ -27,10 +28,14 @@ struct Platform {
   virtual std::string sys_json() = 0;            // {"version":..,"heap":..,"uptime":..}
   virtual bool in_setup_ap() = 0;
   virtual void settings_changed(bool network) = 0;
+  virtual bool link_settled() { return true; }   // false：新的鮑率還沒套用，現在傳檔會斷在中間
   virtual void restart() = 0;                    // 稍後重開
   // 把通知送到手機（ntfy 格式的 JSON）。會等網路，只能在背景工作呼叫
   enum class Push { Ok, Retry, Rejected };
   virtual Push push(const std::string &url, const std::string &json, std::string &err) = 0;
+  // 開一次網址，用來關智慧插座。Home Assistant 的 webhook 用 POST，其他用 GET
+  virtual bool reach(const std::string &url, std::string &err) = 0;      // 只確認連得到，不送要求
+  virtual Push fetch(const std::string &url, std::string &err) = 0;
   virtual bool ota_begin(std::string &err) = 0;
   virtual bool ota_write(const char *d, size_t n, std::string &err) = 0;
   virtual bool ota_end(bool commit, std::string &err) = 0;

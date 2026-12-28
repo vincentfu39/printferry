@@ -20,6 +20,7 @@ struct ObjInfo {
 struct LayerInfo { uint32_t offset; float z; uint16_t rem_min; };   // rem_min 0xFFFF = 未知
 struct Seg { uint32_t offset; int8_t obj; };                        // 從 offset 開始印哪個零件
 
+struct Args;
 struct GcodeMeta {
   uint32_t bytes = 0;
   std::vector<ObjInfo> objects;
@@ -59,11 +60,11 @@ private:
 
   struct Support { float d[DIRS]; Pt p[DIRS]; bool any = false; };
 
-  bool out(const char *s, size_t n);
+  bool out(size_t n);
   bool line(char *s, size_t n, bool nl);
   void comment(const char *s, size_t n);
   bool gcode(const char *s);
-  void motion(const char *s, int g);
+  void motion(const Args &a, int g);
   void extend(float x, float y);
   void set_obj(int idx);
   void flush_marker();
@@ -71,7 +72,7 @@ private:
 
   Sink sink_;
   GcodeMeta m_;
-  std::string buf_, obuf_;
+  std::string buf_;
   bool raw_line_ = false, ok_ = true;
   std::vector<Support> sup_;
   std::map<std::string, int> ids_;

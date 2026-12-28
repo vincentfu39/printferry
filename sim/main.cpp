@@ -42,8 +42,8 @@ int main(int c, char **v) {
   SimPlatform plat(root + "/fs"); SimMarlin mar(root + "/sd", rate); SimSd sd(mar, root + "/sd");
   Printer pr([&](const char *d, size_t n) { mar.input(d, n); return true; }, [&] { return plat.ms(); }); mar.out = [&](const std::string &s) { pr.rx(s.data(), s.size()); };
   App app(plat, sd, pr); Api api(app); app.begin(); pr.connected();
-  s_poke = [&](const std::string &e) { if (e == "runout") mar.runout(); else if (e == "plr") { mar.set_plr(true); pr.disconnected(); pr.connected(); } else if (e == "old") { mar.old_fw = true; pr.disconnected(); pr.connected(); } else if (e == "fast") mar.rate_ = 40; else if (e == "cool") mar.heat_timeout = 1000; };
-  std::thread([&] { for (;;) { mar.step(10); usleep(10000); } }).detach(); std::thread([&] { for (;;) { pr.step(); pr.wait_activity(50); } }).detach(); std::thread([&] { for (;;) { app.tick(); usleep(500000); } }).detach();
+  s_poke = [&](const std::string &e) { if (e == "runout") mar.runout(); else if (e == "plr") { mar.set_plr(true); pr.disconnected(); pr.connected(); } else if (e == "old") { mar.old_fw = true; pr.disconnected(); pr.connected(); } else if (e == "power") { pr.disconnected(); mar.reset_board(); pr.connected(); } else if (e == "held") { mar.m27c = false; pr.disconnected(); pr.connected(); } else if (e == "fast") mar.rate_ = 40; else if (e == "cool") mar.heat_timeout = 1000; };
+  std::thread([&] { for (;;) { mar.step(10); usleep(10000); } }).detach(); std::thread([&] { for (;;) { pr.step(); pr.wait_activity(50); } }).detach(); std::thread([&] { for (;;) { app.tick(); usleep(500000); } }).detach(); std::thread([&] { for (;;) { app.notify_tick(); sleep(1); } }).detach();
   const int s = socket(AF_INET, SOCK_STREAM, 0), one = 1; setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); sockaddr_in a = {}; a.sin_family = AF_INET; a.sin_port = htons(port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   if (bind(s, (sockaddr *)&a, sizeof a) || listen(s, 16)) { perror("bind"); return 1; }
   printf("http://127.0.0.1:%d\n", port); fflush(stdout);

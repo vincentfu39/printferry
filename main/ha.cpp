@@ -46,15 +46,16 @@ static void announce(const Settings &s) {
     if (*icon) x += std::string(",\"icon\":\"") + icon + "\"";
     ent("sensor", key, name, x);
   };
-  sens("status", "狀態", "", "", "mdi:printer-3d"); sens("file", "檔案", "", "", "mdi:file-document-outline");
-  sens("progress", "進度", "%", "", "mdi:progress-check"); sens("remaining", "剩餘時間", "min", "duration", "");
-  sens("nozzle", "噴頭溫度", "°C", "temperature", ""); sens("bed", "熱床溫度", "°C", "temperature", "");
-  sens("layer", "圖層", "", "", "mdi:layers"); sens("cancelled", "已停止的零件", "", "", "mdi:cube-off-outline");
-  sens("last", "上次結果", "", "", "mdi:history"); sens("todo", "需要處理的事", "", "", "mdi:account-alert");
-  ent("binary_sensor", "printing", "正在列印", ",\"state_topic\":\"" + s_base + "/state\",\"value_template\":\"{{ 'ON' if value_json.printing else 'OFF' }}\",\"device_class\":\"running\"");
-  ent("binary_sensor", "attention", "需要你處理", ",\"state_topic\":\"" + s_base + "/state\",\"value_template\":\"{{ 'ON' if value_json.attention else 'OFF' }}\",\"device_class\":\"problem\"");
+  const bool E = s.lang == "en";
+  sens("status", E ? "Status" : "狀態", "", "", "mdi:printer-3d"); sens("file", E ? "File" : "檔案", "", "", "mdi:file-document-outline");
+  sens("progress", E ? "Progress" : "進度", "%", "", "mdi:progress-check"); sens("remaining", E ? "Time left" : "剩餘時間", "min", "duration", "");
+  sens("nozzle", E ? "Nozzle temperature" : "噴頭溫度", "°C", "temperature", ""); sens("bed", E ? "Bed temperature" : "熱床溫度", "°C", "temperature", "");
+  sens("layer", E ? "Layer" : "圖層", "", "", "mdi:layers"); sens("cancelled", E ? "Cancelled parts" : "已停止的零件", "", "", "mdi:cube-off-outline");
+  sens("last", E ? "Last result" : "上次結果", "", "", "mdi:history"); sens("todo", E ? "To do" : "需要處理的事", "", "", "mdi:account-alert");
+  ent("binary_sensor", "printing", E ? "Printing" : "正在列印", ",\"state_topic\":\"" + s_base + "/state\",\"value_template\":\"{{ 'ON' if value_json.printing else 'OFF' }}\",\"device_class\":\"running\"");
+  ent("binary_sensor", "attention", E ? "Needs attention" : "需要你處理", ",\"state_topic\":\"" + s_base + "/state\",\"value_template\":\"{{ 'ON' if value_json.attention else 'OFF' }}\",\"device_class\":\"problem\"");
   auto btn = [&](const char *key, const char *name, const char *icon) { ent("button", key, name, ",\"command_topic\":\"" + s_base + "/cmd\",\"payload_press\":\"" + key + "\",\"icon\":\"" + icon + "\""); };
-  btn("pause", "暫停", "mdi:pause"); btn("resume", "繼續", "mdi:play"); btn("stop", "停止列印", "mdi:stop");
+  btn("pause", E ? "Pause" : "暫停", "mdi:pause"); btn("resume", E ? "Resume" : "繼續", "mdi:play"); btn("stop", E ? "Stop print" : "停止列印", "mdi:stop");
   pub(s_base + "/online", "online", true);
   esp_mqtt_client_subscribe(s_c, (s_base + "/cmd").c_str(), 1);
   esp_mqtt_client_subscribe(s_c, "homeassistant/status", 1);
@@ -62,10 +63,11 @@ static void announce(const Settings &s) {
 
 static std::string state(App &a) {
   const PState s = a.pr.state(); const JobInfo j = a.job();
-  const char *st = !s.connected ? "未連線" : s.halted ? "緊急停止" : !s.ready ? "連線中" : a.uploading() ? "傳檔中" : s.fil != Fil::None && s.job == Job::Paused ? (s.runout ? "線材用完" : "換線中") : s.job == Job::Printing ? "列印中" : s.job == Job::Paused ? "已暫停" : "待機";
+  const bool E = a.en(); auto L = [&](const char *zh, const char *en) { return E ? en : zh; };
+  const char *st = !s.connected ? L("未連線", "Offline") : s.halted && a.off_waiting() ? L("等插座斷電", "Waiting for power off") : s.halted ? L("緊急停止", "Emergency stop") : !s.ready ? L("連線中", "Connecting") : a.uploading() ? L("傳檔中", "Uploading") : s.fil != Fil::None && s.job == Job::Paused ? (s.runout ? L("線材用完", "Out of filament") : L("換線中", "Changing filament")) : s.job == Job::Printing ? L("列印中", "Printing") : s.job == Job::Paused ? L("已暫停", "Paused") : L("待機", "Idle");
   const int layer = j.active ? a.job_layer(j, s) + 1 : 0, rem = j.active ? a.job_remaining_min(j, s) : -1;
   bool push; const std::string todo = a.attention(s, push);
-  return "{\"last\":" + jstr(a.last_result()) + ",\"todo\":" + jstr(todo.empty() ? "沒有" : todo) + ",\"attention\":" + (todo.empty() ? "false" : "true") + ",\"status\":" + jstr(st) + ",\"file\":" + jstr(j.name.substr(0, 200)) + fmtf(",\"progress\":%.1f,\"remaining\":%s,\"nozzle\":%.1f,\"bed\":%.1f,\"layer\":\"%d/%d\",\"cancelled\":%d,\"printing\":%s}",
+  return "{\"last\":" + jstr(a.last_result()) + ",\"todo\":" + jstr(todo.empty() ? L("沒有", "None") : todo) + ",\"attention\":" + (todo.empty() ? "false" : "true") + ",\"status\":" + jstr(st) + ",\"file\":" + jstr(j.name.substr(0, 200)) + fmtf(",\"progress\":%.1f,\"remaining\":%s,\"nozzle\":%.1f,\"bed\":%.1f,\"layer\":\"%d/%d\",\"cancelled\":%d,\"printing\":%s}",
     s.size && j.active ? 100.0 * s.pos / s.size : 0.0, rem < 0 ? "0" : std::to_string(rem).c_str(), s.nozzle, s.bed, layer, j.meta ? (int)j.meta->layers.size() : 0,
     __builtin_popcount(j.cancelled), s.job == Job::Printing ? "true" : "false");
 }
