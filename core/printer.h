@@ -97,6 +97,8 @@ public:
   CmdResult cmd(const std::string &line, uint32_t wait_ms = 8000);                      // 任何狀態都可以：只用來查詢
   CmdResult idle_cmd(const std::string &line, uint32_t wait_ms = 8000);                 // 印表機確認閒置才會執行
   CmdResult job_cmd(uint32_t job, const std::string &line, uint32_t wait_ms = 8000);     // 印表機確認還是同一次列印才會執行
+  // 上一次等不到回答（Pending）的開始要求，後來怎麼了
+  enum class Late { Waiting, Started, Not }; Late late_start() const;
   bool refresh(uint32_t wait_ms = 8000);     // 向印表機要一次最新狀態
   // job = 使用者看到的那一次列印；已經換了一個就不會執行。0 = 目前這一次
   bool stop_print(uint32_t job = 0);  // M524 J…，由緊急解析器立即處理
@@ -165,7 +167,7 @@ private:
   PState s_;
   std::string buf_;
   std::deque<CmdP> q_;
-  CmdP cur_;
+  CmdP cur_, late_;
   std::deque<LogLine> log_;
   uint32_t seq_ = 0;
   std::deque<JobEvent> ev_;

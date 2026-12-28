@@ -69,6 +69,11 @@ static int hexv(char c) {
   return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
 }
 
+std::string url_encode(const std::string &s) {
+  std::string o;
+  for (unsigned char c : s) if (isalnum(c) || strchr("-_.~", c)) o += (char)c; else o += fmtf("%%%02X", c);
+  return o;
+}
 std::string url_decode(const std::string &s, bool plus) {
   std::string o; o.reserve(s.size());
   for (size_t i = 0; i < s.size(); i++) {

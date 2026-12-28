@@ -15,6 +15,7 @@ std::string json_escape(const std::string &s);          // 不含外層引號；
 inline std::string jstr(const std::string &s) { return "\"" + json_escape(s) + "\""; }
 std::string fmtf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+std::string url_encode(const std::string &s);
 std::string url_decode(const std::string &s, bool plus_is_space = true);
 std::string query_param(const std::string &query, const char *key);   // 已解碼
 

@@ -25,8 +25,13 @@ struct Settings {
   std::string camera;
   bool ntfy_on = false; std::string ntfy_server = "https://ntfy.sh", ntfy_topic;      // 手機通知
   bool off_on = false; std::string off_url;  // 印完、降溫後開這個網址，把智慧插座關掉
+  bool first_on = true;                      // 第一層印完也通知
+  bool photo_on = false; std::string snap;   // 通知附上照片；snap 是攝影機的單張照片網址
+  int svc_h[3] = {100, 200, 500};            // 保養間隔（小時）：上油、皮帶、噴嘴。0 = 不提醒
+  int watts = 0; double kwh = 0; std::string cur = "$";      // 算電費用：平均瓦數、每度電的價錢、錢的符號
   std::string lang = "zh";                   // 通知與 Home Assistant 用的語言：zh 或 en
   bool configured() const { return !pw_hash.empty(); }
+  double hourly() const { return watts / 1000.0 * kwh; }      // 每小時的電費
 };
 
 struct FileEntry { std::string sfn, name; uint32_t size = 0; bool has_meta = false; uint32_t est = 0; int objects = 0; };
@@ -41,10 +46,12 @@ struct JobInfo {
   uint32_t cancelled = 0;            // 已停止的零件：印表機的紀錄，加上還沒送出的變更
   uint32_t pend_on = 0, pend_off = 0;   // 暫停中的變更，繼續後才送。只留在記憶體：重新連線就作廢，以印表機的紀錄為準
   std::shared_ptr<GcodeMeta> meta;
+  float charged = 0, paid = 0;       // 換捲之前已經算在別捲上的克數，和那些線材的錢
+  int first = 0;                     // 第一層：0 還沒看過 1 正在印 2 印過了，或不用通知
   bool exact = false;                // sfn 是印表機確認過的完整路徑，才能拿來再印一次
 };
 
-struct OpResult { bool ok = false; std::string msg; };
+struct OpResult { bool ok = false; std::string msg; bool pending = false; };      // pending：已經送出，印表機還沒回答
 
 class App {
 public:
@@ -63,7 +70,7 @@ public:
   // 列印
   // job = 使用者看到的列印編號，已經換了一個就不執行；0 = 目前這一次
   OpResult pause(uint32_t job = 0), resume(uint32_t job = 0), stop(uint32_t job = 0), emergency();
-  OpResult start_file(const std::string &sfn, uint32_t size = 0);     // size：紀錄裡的大小，不同就不印
+  OpResult start_file(const std::string &sfn, uint32_t size = 0, uint32_t queued = 0);     // size：紀錄裡的大小，不同就不印。queued：佇列裡的編號
   OpResult delete_file(const std::string &sfn);
   OpResult object(int idx, bool cancel, uint32_t job);
   OpResult console(const std::string &line, uint32_t job = 0);
@@ -74,7 +81,7 @@ public:
   // 傳檔：begin → write… → finish 或 abort。整段期間獨占印表機。
   OpResult upload_begin(const std::string &name, int64_t expected, int64_t need = -1, bool own = false);      // need：實際會占用的空間，沒給就等於 expected
   bool upload_write(const char *d, size_t n);
-  OpResult upload_finish(bool print, std::string *sfn = nullptr);
+  OpResult upload_finish(bool print, std::string *sfn = nullptr, uint32_t *size = nullptr);      // size：卡片裡的大小；標準模式不送註解，會比原檔小
   void upload_abort();
   std::string upload_why() const { return up_.scan && !up_.scan->bad.empty() ? up_.scan->bad : up_.err.empty() ? "寫入 SD 卡失敗，已取消" : up_.err; }      // 只給正在傳檔的那個執行緒用
 
@@ -85,7 +92,7 @@ public:
   std::string temps_json();
   std::string files_json(bool refresh, OpResult &r);
   std::string history_json();
-  std::string stats_json();
+  std::string stats_json(), spools_json(), queue_json();
   std::string last_result();                 // 例如「完成」或停止的原因
   // 現在需要人處理的事，沒有就是空字串。push：值得傳到手機
   std::string attention(const PState &s, bool &push) const;
@@ -95,6 +102,7 @@ public:
   void notify_tick();                        // 專用工作每秒呼叫一次，會等網路
   OpResult notify_test();
   uint32_t off_wait_ms = 300000;             // 降溫後再等多久才關插座
+  std::atomic<uint32_t> rec_retry_ms{5000};              // 紀錄讀不到時，隔多久再讀一次
   uint32_t off_gone_ms = 20000;              // 要求關閉之後，等多久還沒斷電就要人處理
   std::string reason(const std::string &why) const;      // 照設定的語言說明沒印完的原因
   bool en() const { std::lock_guard<std::mutex> l(m_); return cfg_.lang == "en"; }
@@ -149,7 +157,7 @@ private:
   OpResult off_release();                    // 結束等待。停機了要重開印表機才能用。需持有 flow_
   std::atomic<bool> off_hold_{false}; uint32_t off_hold_epoch_ = 0; uint64_t off_at_ = 0; std::atomic<bool> off_told_{false}; bool off_sent_ = false;      // off_sent_：這次真的要送出了
   bool off_pending_ = false; uint64_t off_cool_ = 0; uint32_t off_epoch_ = 0;      // 由 m_ 保護
-  void notice(const std::string &title, const std::string &body, bool urgent);
+  void notice(const std::string &title, const std::string &body, bool urgent, bool photo = false);
   bool flow_wait(std::string &why);
   bool enter(std::string &why);              // 等到輪到自己，並再確認一次印表機閒置；成功時持有 flow_
   bool area(float &x, float &y) const;       // 床面大小：設定 → 印表機回報 → 220
@@ -159,7 +167,7 @@ private:
   std::vector<std::string> suspects_; std::string suspect_seen_; bool left_bad_ = false;
   std::vector<std::string> retired_; bool retire(const std::string &sfn);      // 重新傳完、已經沒問題，但紀錄還沒改成功的檔名；tick 會再試
   OpResult clean_now(const std::string &want); bool suspect(const std::string &sfn, bool add); bool no_print(const std::string &sfn) const;
-  OpResult std_upload(const std::string &name, int64_t need), std_finish(bool print, std::string *sfn);
+  OpResult std_upload(const std::string &name, int64_t need), std_finish(bool print, std::string *sfn, uint32_t *size);
   void bed_clear();
   void bed_publish();                        // 把目前的校正狀態一次交給畫面
   struct BedView { int mode = 0; uint32_t gen = 0, rev = 0; int z = 0, coarse = 0; } bed_view_;     // 由 m_ 保護
@@ -172,12 +180,16 @@ private:
   std::string dir(const char *f) const { return plat.data_dir() + "/" + f; }
   bool flush_upload(bool all);
   bool sync_objects();
-  OpResult start_on_printer(const std::string &sfn, uint32_t size);
+  OpResult start_on_printer(const std::string &sfn, uint32_t size, uint32_t queued = 0);
   void on_job(const JobEvent &e);
   void find_job();
-  void load_settings(); void load_history();
+  void load_settings();
+  // 開機時讀不到的紀錄先不改寫，免得用空的蓋掉原本的；tick 會再讀。一直讀不到或內容壞了，就把原檔改名成 .bad 留著
+  enum Rec { HIST, STATS, SPOOLS, QUEUE, RECS }; std::atomic<uint8_t> unread_{0}; int rec_tries_[RECS] = {}; uint64_t rec_next_ = 0; double old_spool_ = -1;      // old_spool_：0.4 記的那一捲剩幾克
+  bool unread(Rec r) const { return unread_ >> r & 1; }
+  void load_records();
   // 紀錄先改記憶體，由 tick 寫進內部儲存：寫入可能很慢，不能卡住和印表機的對話或停止按鈕
-  bool hist_dirty_ = false, stats_dirty_ = false, job_dirty_ = false; uint64_t flush_at_ = 0;   // 由 m_ 保護
+  bool hist_dirty_ = false, stats_dirty_ = false, job_dirty_ = false, spool_dirty_ = false, queue_dirty_ = false; uint64_t flush_at_ = 0;   // 由 m_ 保護
   std::mutex io_m_;                          // 一次只有一個人寫紀錄。順序是 io_m_ → m_
   bool flush_records(bool now = false);      // now：不等重試時間
   void save_job() { if (job_.active && job_.id && !job_.sfn.empty()) job_dirty_ = true; }        // 需持有 m_
@@ -187,7 +199,8 @@ private:
   static bool test_file(const std::string &sfn);      // 校正精靈做的測試件
   std::shared_ptr<GcodeMeta> find_meta(const std::string &sfn, uint32_t size, std::string *name) const;
   std::set<std::pair<uint32_t, std::string>> no_meta_;       // 由 m_ 保護：不能確定內容的檔案大小和檔名
-  void forget_file(const std::string &sfn);  // 檔案換過或刪掉了：紀錄裡的舊列印不能再印一次
+  bool forget_file(const std::string &sfn);  // 回傳 false：還有紀錄讀不到，裡面可能有它。 檔案換過或刪掉了：紀錄裡的舊列印不能再印一次
+  bool forget_saved(const std::string &sfn);  // 並確定已經存進板子：重開之後舊紀錄才不會配上新檔案
   std::string meta_path(const std::string &sfn, uint32_t size) const;
   bool save_meta(const std::string &sfn, uint32_t size, const std::string &name, const GcodeMeta &m);
   std::shared_ptr<GcodeMeta> load_meta(const std::string &path, std::string *name) const;
@@ -202,11 +215,37 @@ private:
   JobInfo job_;
   std::string next_sfn_; uint32_t next_size_ = 0; std::string next_name_;
   std::vector<FileEntry> files_; bool files_ok_ = false;
-  struct Hist { std::string name; time_t at; uint32_t secs; bool ok; std::string why; float grams; int cancelled; std::string sfn; uint32_t size; };
+  struct Hist { std::string name; time_t at; uint32_t secs; bool ok; std::string why; float grams; int cancelled; std::string sfn; uint32_t size; float cost = -1; };      // cost：-1 = 沒有設定價錢
   std::vector<Hist> hist_;
   static std::string hist_item(const Hist &h);
-  // 累計使用量；svc：上次保養之後
-  struct Stats { uint32_t jobs = 0, ok = 0; double secs = 0, grams = 0, svc_secs = 0; time_t svc_at = 0; double spool = -1; } stats_;      // spool：這捲線材剩幾克，-1 = 沒有在記
+  // 累計使用量；svc：每一項上次保養之後印了多久
+  struct Svc { double secs = 0; time_t at = 0; };
+  struct Stats { uint32_t jobs = 0, ok = 0; double secs = 0, grams = 0, cost = 0; Svc svc[3]; } stats_;
+  // 線材：每一捲的剩餘重量，用量算在使用中的那一捲（use_，0 = 沒有）。佇列：排好的檔案，每次都要人確認床面才開始。都由 m_ 保護
+  struct Spool { uint32_t id = 0; std::string name, material, color; double left = 0, price = 0; };      // price：每公斤的價錢
+  std::vector<Spool> spools_; uint32_t use_ = 0;
+  struct Queued { uint32_t id; std::string sfn, name; uint32_t size; };      // sfn 空白：檔案換過或刪掉了，要重新加入
+  std::vector<Queued> queue_; uint32_t queue_rev_ = 0;
+  uint32_t queue_wait_ = 0;      // queue_wait_：已要求開始、印表機還沒回答的那一個，知道結果才移除
+  void queue_drop(uint32_t id); void queue_settle(); void queue_taken();                        // 印表機開始印的就是等回答的那一個：移除
+  uint32_t new_id();                         // 隨機編號，重開也不會重複，舊分頁才不會動到別的項目
+  // 這次列印已經結清的用量。和線材的餘額存在同一個檔案，才不會只寫成功一半
+  struct Paid { uint32_t id = 0, size = 0; std::string sfn; double charged = 0, paid = 0; } paid_;
+  bool adopt_paid(const PState &s);          // 重新連上同一次列印：接著上次結清的地方。回傳 false：結清的是別次列印
+  bool job_old_ = false;                     // job.json 裡的列印確定已經結束，只是還沒刪掉
+  bool job_known_ = false;                   // 重開之前有列印還沒結束
+  bool can_settle(const PState &s) const;    // 知道目前用了多少，才能換捲
+  Spool *spool_in_use();
+  void charge(double used);                  // 把用到 used 克為止、還沒算的部分，算在使用中的那一捲
+  void charge_so_far();                      // 換捲或改重量之前先結清
+  void wear(uint32_t secs, bool en);         // 累計保養時間，到了就通知
+  std::string spools_str() const, queue_str() const;
+  void load_spools(const cJSON *o), load_queue(const cJSON *o);
+  bool stock_op(const std::string &op, const cJSON *b, OpResult &r);      // 線材、佇列、保養。回傳 false：不是這裡的操作
+  OpResult queue_start(uint32_t id, const std::string &file, uint32_t size);
+  static float grams_of(const GcodeMeta &m);
+  static bool same_material(const std::string &a, const std::string &b);
+  void first_layer(const PState &s);
   static std::string stats_str(const Stats &s);
 
   struct Temp { uint16_t n, ns, b, bs; };
@@ -215,15 +254,18 @@ private:
   uint64_t sd_try_ = 0, test_next_ = 0, retire_next_ = 0; std::atomic<bool> maint_{false};
   std::mutex bed_m_; Bed bed_; std::atomic<int> bed_mode_{0}; std::atomic<int> bed_z_{0}, bed_coarse_{0}, bed_rev_{0};   // 單位 0.01 mm
   // 通知只送給發生當下的那一組設定；換了主題、伺服器或關掉，排隊中的就作廢
-  struct Notice { std::string title, body; bool urgent; int tries; uint64_t next; };
-  struct NoteTo { bool on = false; std::string server, topic, name; } note_to_; uint32_t note_gen_ = 0;
+  struct Notice { std::string title, body; bool urgent; int tries; uint64_t next; bool photo; };
+  struct NoteTo { bool on = false; std::string server, topic, name, snap; } note_to_; uint32_t note_gen_ = 0;
   std::mutex note_m_; std::vector<Notice> notes_;      // 最內層的鎖，拿著它時不再拿別的
   void note_config(const Settings &s);
   Platform::Push send_notice(const NoteTo &to, const std::string &title, const std::string &body, bool urgent, std::string &err);
+  Platform::Push send_photo(const NoteTo &to, const std::string &title, const std::string &body, std::string &err);
   std::string att_;                          // 正在提醒的那件事，只有 tick 使用
   uint64_t bed_next_ = 0;                    // 只有 tick 使用
 };
 
+bool valid_sfn(const std::string &s);
+extern const char *UNSAVED;                 // 接在訊息後面：紀錄還沒寫進板子
 bool write_file_atomic(const std::string &path, const std::string &data);
 bool read_file(const std::string &path, std::string &out, size_t max = 512 * 1024);
 

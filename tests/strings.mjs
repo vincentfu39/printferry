@@ -32,5 +32,5 @@ export function cStrings(src) {
   }
   return out.filter(s => CJK.test(s));
 }
-export const files = { js: ['web/app.js'], c: ['core/app.cpp', 'core/api.cpp', 'core/printer.cpp', 'core/gcode_scan.cpp', 'core/multipart.cpp', 'core/testprint.cpp', 'core/util.cpp', 'main/plat.cpp', 'main/httpd.cpp', 'main/usb_link.cpp', 'main/uart_link.cpp'] };
+export const files = { js: ['web/app.js'], c: ['core/app.cpp', 'core/stock.cpp', 'core/api.cpp', 'core/printer.cpp', 'core/gcode_scan.cpp', 'core/multipart.cpp', 'core/testprint.cpp', 'core/util.cpp', 'main/plat.cpp', 'main/httpd.cpp', 'main/usb_link.cpp', 'main/uart_link.cpp'] };
 if (process.argv[1].endsWith('strings.mjs')) for (const [k, l] of Object.entries(files)) for (const f of l) { let t; try { t = readFileSync(f, 'utf8'); } catch { continue; } console.log('## ' + f); for (const s of new Set((k === 'js' ? jsStrings : cStrings)(t))) console.log(s); }

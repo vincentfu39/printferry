@@ -192,12 +192,21 @@ CmdResult Printer::wait_done(Lock &l, const CmdP &c, uint32_t wait_ms) {
         r.status = parked ? CmdStatus::Parked : CmdStatus::NotSent;
         return r;
       }
-      r = c->res; r.status = CmdStatus::Pending;
+      r = c->res; r.status = CmdStatus::Pending; if (c->kind == Kind::Idle && (c->name == "M7995" || c->name == "M24")) late_ = c;
       return r;
     }
     cv_.wait_for(l, std::chrono::milliseconds(std::min<uint64_t>(end - now, 200)));
   }
   return c->res;
+}
+
+Printer::Late Printer::late_start() const {
+  Lock l(m_);
+  if (late_ && late_->st != Cmd::Done) return Late::Waiting;
+  const CmdStatus st = late_ ? late_->res.status : CmdStatus::NoReply;
+  if (st == CmdStatus::Ok) return Late::Started;
+  if (st != CmdStatus::NoReply && st != CmdStatus::Offline) return Late::Not;
+  return s_.ready && s_.link != Link::Unknown && !resync_ && s_.job == Job::Idle ? Late::Not : Late::Waiting;      // 斷線或沒回答：等它再說一次自己是閒置
 }
 
 static bool guarded_ok(const PState &s, CmdResult &r) {

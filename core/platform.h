@@ -33,6 +33,8 @@ struct Platform {
   // 把通知送到手機（ntfy 格式的 JSON）。會等網路，只能在背景工作呼叫
   enum class Push { Ok, Retry, Rejected };
   virtual Push push(const std::string &url, const std::string &json, std::string &err) = 0;
+  // 從攝影機抓一張照片，直接轉送到 url（ntfy 的附件）。沒送成就回傳失敗，由呼叫的人改送純文字
+  virtual bool photo(const std::string &camera, const std::string &url, std::string &err) = 0;
   // 開一次網址，用來關智慧插座。Home Assistant 的 webhook 用 POST，其他用 GET
   virtual bool reach(const std::string &url, std::string &err) = 0;      // 只確認連得到，不送要求
   virtual Push fetch(const std::string &url, std::string &err) = 0;

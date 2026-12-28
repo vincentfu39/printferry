@@ -58,6 +58,48 @@ Platform::Push EspPlatform::push(const std::string &url, const std::string &json
   err = fmtf("通知伺服器回應 %d", st);
   return st == 429 || st >= 500 ? Push::Retry : Push::Rejected;
 }
+// 照片可能比記憶體大：先接上攝影機、確認真的是圖片，再一段一段轉送。攝影機沒說大小時才整張放進記憶體
+bool EspPlatform::photo(const std::string &cam, const std::string &url, std::string &err) {
+  if (!net_online()) { err = "沒有連上 WiFi"; return false; }
+  struct Http { esp_http_client_handle_t h = nullptr; ~Http() { if (h) esp_http_client_cleanup(h); } } in, out;
+  struct Mem { char *p = nullptr; ~Mem() { heap_caps_free(p); } } buf;
+  constexpr int CHUNK = 2048; const uint64_t end = ms() + 30000;
+  esp_http_client_config_t c = {};
+  c.url = cam.c_str(); c.timeout_ms = 8000; c.disable_auto_redirect = true; c.crt_bundle_attach = esp_crt_bundle_attach;
+  if (cam.find('@') != std::string::npos) c.auth_type = HTTP_AUTH_TYPE_BASIC;
+  err = "攝影機的網址不正確"; if (!(in.h = esp_http_client_init(&c))) return false;
+  err = "連不到攝影機"; if (esp_http_client_open(in.h, 0) != ESP_OK) return false;
+  int64_t len = esp_http_client_fetch_headers(in.h);
+  if (const int st = esp_http_client_get_status_code(in.h); st != 200) { err = fmtf("攝影機回應 %d", st); return false; }
+  const bool known = len > 0; const size_t most = known ? 0 : heap_caps_get_free_size(MALLOC_CAP_SPIRAM) > 2u << 20 ? 1u << 20 : 48u << 10;
+  if (len > 4 << 20) { err = "照片太大"; return false; }
+  buf.p = (char *)heap_caps_malloc_prefer(known ? CHUNK : most, 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_DEFAULT);
+  err = "記憶體不足"; if (!buf.p) return false;
+  // 最後一段至少留 64 個位元組，結尾標記才不會被切成兩半；有些攝影機會在結尾後面補幾個 0
+  auto part = [](int64_t left) { return (size_t)(left <= CHUNK ? left : std::min<int64_t>(CHUNK, left - 64)); };
+  auto ended = [&](size_t n) { for (size_t i = n > 64 ? n - 64 : 0; i + 1 < n; i++) if (!memcmp(buf.p + i, "\xFF\xD9", 2)) return true; return false; };
+  auto pull = [&](size_t want, size_t n = 0) { while (n < want && ms() < end) { const int k = esp_http_client_read(in.h, buf.p + n, (int)(want - n)); if (k <= 0) break; n += k; } return n; };
+  size_t n = pull(4);                            // 先看開頭：影片串流沒有結尾，不能等它收完
+  err = "攝影機給的不是單張照片，請填拍照（snapshot）的網址，不是影片的"; if (n < 4 || memcmp(buf.p, "\xFF\xD8\xFF", 3)) return false;
+  n = pull(known ? part(len) : most, n); if (known && n < part(len)) { err = "照片沒有收完整"; return false; }
+  if (!known) {                                  // 有些攝影機傳完就斷線，不說大小：看 JPEG 的結尾
+    if (n == most) { err = "照片太大"; return false; }
+    len = n;
+  }
+  if (len == (int64_t)n && !ended(n)) { err = "照片沒有收完整"; return false; }
+  c = {}; c.url = url.c_str(); c.method = HTTP_METHOD_PUT; c.timeout_ms = 15000; c.disable_auto_redirect = true; c.crt_bundle_attach = esp_crt_bundle_attach; c.buffer_size_tx = 1536;      // 標題和內文放在網址裡，比較長
+  err = "通知伺服器的網址不正確"; if (!(out.h = esp_http_client_init(&c))) return false;
+  esp_http_client_set_header(out.h, "Content-Type", "image/jpeg");
+  err = "連不到通知伺服器"; if (esp_http_client_open(out.h, (int)len) != ESP_OK) return false;
+  for (int64_t left = len;;) {
+    for (size_t o = 0; o < n;) { const int k = esp_http_client_write(out.h, buf.p + o, (int)(n - o)); if (k <= 0 || ms() > end) return false; o += k; }
+    if (!(left -= n)) break;
+    n = pull(part(left)); if (n < part(left) || (left == (int64_t)n && !ended(n))) { err = "照片沒有收完整"; return false; }      // 不送最後一段，伺服器就不會收下壞的照片
+  }
+  if (esp_http_client_fetch_headers(out.h) < 0) return false;
+  const int st = esp_http_client_get_status_code(out.h); err = fmtf("通知伺服器回應 %d", st);
+  return st >= 200 && st < 300;
+}
 bool EspPlatform::reach(const std::string &url, std::string &err) {
   err = "沒有連上 WiFi"; if (!net_online()) return false;
   err = "插座的網址不正確"; const size_t a = url.find("://"); if (a == std::string::npos) return false;

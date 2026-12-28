@@ -121,7 +121,9 @@ Reply Api::settings_get() {
   const Settings s = app_.settings();
   return json("{\"name\":" + jstr(s.name) + fmtf(",\"bed_x\":%d,\"bed_y\":%d,\"nozzle_max\":%d,\"bed_max\":%d,\"baud\":%d", s.bed_x, s.bed_y, s.nozzle_max, s.bed_max, s.baud) + ",\"ssid\":" + jstr(s.ssid) + ",\"api_key\":" + jstr(s.api_key) + ",\"mqtt_on\":" + (s.mqtt_on ? "true" : "false") +
     ",\"mqtt_host\":" + jstr(s.mqtt_host) + ",\"mqtt_port\":" + std::to_string(s.mqtt_port) + ",\"mqtt_user\":" + jstr(s.mqtt_user) + ",\"mqtt_has_pass\":" + (s.mqtt_pass.empty() ? "false" : "true") +
-    ",\"camera\":" + jstr(s.camera) + ",\"ntfy_on\":" + (s.ntfy_on ? "true" : "false") + ",\"ntfy_server\":" + jstr(s.ntfy_server) + ",\"ntfy_topic\":" + jstr(s.ntfy_topic) + ",\"off_on\":" + (s.off_on ? "true" : "false") + ",\"off_url\":" + jstr(s.off_url) + ",\"lang\":" + jstr(s.lang) + ",\"net\":" + app_.plat.net_json() + ",\"sys\":" + app_.plat.sys_json() + "}");
+    ",\"camera\":" + jstr(s.camera) + ",\"ntfy_on\":" + (s.ntfy_on ? "true" : "false") + ",\"ntfy_server\":" + jstr(s.ntfy_server) + ",\"ntfy_topic\":" + jstr(s.ntfy_topic) +
+    ",\"first_on\":" + (s.first_on ? "true" : "false") + ",\"photo_on\":" + (s.photo_on ? "true" : "false") + ",\"snap\":" + jstr(s.snap) + fmtf(",\"svc_oil\":%d,\"svc_belt\":%d,\"svc_nozzle\":%d,\"watts\":%d,\"kwh\":%.4g", s.svc_h[0], s.svc_h[1], s.svc_h[2], s.watts, s.kwh) + ",\"cur\":" + jstr(s.cur) +
+    ",\"off_on\":" + (s.off_on ? "true" : "false") + ",\"off_url\":" + jstr(s.off_url) + ",\"lang\":" + jstr(s.lang) + ",\"net\":" + app_.plat.net_json() + ",\"sys\":" + app_.plat.sys_json() + "}");
 }
 
 Reply Api::settings_post(Req &r) {
@@ -136,11 +138,23 @@ Reply Api::settings_post(Req &r) {
   }
   const struct { const char *k; int *to, lo, hi; bool zero; const char *msg; } nums[] = {
     {"bed_x", &s.bed_x, 50, 1000, true, "床面寬度要在 50 到 1000 mm，或填 0 自動"}, {"bed_y", &s.bed_y, 50, 1000, true, "床面深度要在 50 到 1000 mm，或填 0 自動"},
-    {"nozzle_max", &s.nozzle_max, 180, 320, false, "噴頭上限要在 180 到 320°C"}, {"bed_max", &s.bed_max, 40, 150, true, "熱床上限要在 40 到 150°C，沒有熱床填 0"}, {"baud", &s.baud, 9600, 2000000, false, "鮑率不正確"}};
+    {"nozzle_max", &s.nozzle_max, 180, 320, false, "噴頭上限要在 180 到 320°C"}, {"bed_max", &s.bed_max, 40, 150, true, "熱床上限要在 40 到 150°C，沒有熱床填 0"}, {"baud", &s.baud, 9600, 2000000, false, "鮑率不正確"},
+    {"svc_oil", &s.svc_h[0], 1, 10000, true, "保養間隔要在 1 到 10000 小時，或填 0 不提醒"}, {"svc_belt", &s.svc_h[1], 1, 10000, true, "保養間隔要在 1 到 10000 小時，或填 0 不提醒"}, {"svc_nozzle", &s.svc_h[2], 1, 10000, true, "保養間隔要在 1 到 10000 小時，或填 0 不提醒"},
+    {"watts", &s.watts, 1, 5000, true, "耗電量要在 1 到 5000 W，或填 0 不計算"}};
   for (auto &n : nums) if (const cJSON *p = cJSON_GetObjectItemCaseSensitive(j.get(), n.k)) {
     if (!cJSON_IsNumber(p) || p->valuedouble != p->valueint || !((n.zero && !p->valueint) || (p->valueint >= n.lo && p->valueint <= n.hi))) return err(400, n.msg);
     *n.to = p->valueint;
   }
+  if (const cJSON *p = cJSON_GetObjectItemCaseSensitive(j.get(), "kwh")) { if (!cJSON_IsNumber(p) || !(p->valuedouble >= 0 && p->valuedouble <= 100000)) return err(400, "電價不正確"); s.kwh = p->valuedouble; }
+  if (gets(j.get(), "cur", v)) { v = clean(v, 64); if (v.size() > 12) return err(400, "錢的符號太長"); s.cur = v; }
+  if (gets(j.get(), "snap", v)) {
+    v = clean(v, 200);
+    if (!v.empty() && v.compare(0, 7, "http://") && v.compare(0, 8, "https://")) return err(400, "攝影機網址要以 http:// 或 https:// 開頭");
+    s.snap = v;
+  }
+  if (const cJSON *p = cJSON_GetObjectItemCaseSensitive(j.get(), "first_on")) s.first_on = cJSON_IsTrue(p);
+  if (const cJSON *p = cJSON_GetObjectItemCaseSensitive(j.get(), "photo_on")) s.photo_on = cJSON_IsTrue(p);
+  if (s.photo_on && s.snap.empty()) return err(400, "請先填拍照用的網址");
   if (gets(j.get(), "mqtt_host", v)) s.mqtt_host = clean(v, 64);
   if (gets(j.get(), "mqtt_user", v)) s.mqtt_user = clean(v, 64);
   if (gets(j.get(), "mqtt_pass", v) && !v.empty()) s.mqtt_pass = clean(v, 128);
@@ -215,11 +229,11 @@ Reply Api::upload_raw(Req &r) {
     if (!app_.upload_write(t.get(), n)) { e = err(507, app_.upload_why()); e.close = true; return e; }
     left -= n;
   }
-  std::string sfn; const bool print = query_param(r.query, "print") == "1";
+  std::string sfn; uint32_t size = 0; const bool print = query_param(r.query, "print") == "1";
   up.on = false;                                   // 之後由 upload_finish 自己收尾；中間不可以有會失敗的動作
-  const OpResult f = app_.upload_finish(print, &sfn);
+  const OpResult f = app_.upload_finish(print, &sfn, &size);
   if (!f.ok) return err(409, f.msg);
-  return json("{\"ok\":true,\"msg\":" + jstr(f.msg) + ",\"file\":" + jstr(sfn) + "}");
+  return json("{\"ok\":true,\"msg\":" + jstr(f.msg) + ",\"file\":" + jstr(sfn) + fmtf(",\"size\":%u}", (unsigned)size));
 }
 
 Reply Api::upload_octo(Req &r) {
@@ -295,8 +309,9 @@ Reply Api::octo(Req &r) {
     return json(fmtf("{\"temperature\":{\"tool0\":{\"actual\":%.1f,\"target\":%.0f},\"bed\":{\"actual\":%.1f,\"target\":%.0f}},\"state\":{\"text\":\"%s\",\"flags\":{\"operational\":%s,\"printing\":%s,\"paused\":%s,\"ready\":%s,\"error\":%s}}}",
       s.nozzle, s.nozzle_set, s.bed, s.bed_set, text, s.ready ? "true" : "false", pr ? "true" : "false", pa ? "true" : "false", s.ready && !pr && !pa ? "true" : "false", s.halted ? "true" : "false"));
   const int rem = j.active ? app_.job_remaining_min(j, s) : -1;
-  return json("{\"job\":{\"file\":{\"name\":" + (j.active ? jstr(j.name) : std::string("null")) + fmtf(",\"size\":%u}},\"progress\":{\"completion\":%.2f,\"printTime\":%u,\"printTimeLeft\":%s},\"state\":\"%s\"}",
-    (unsigned)s.size, s.size ? 100.0 * s.pos / s.size : 0.0, j.active ? (unsigned)((app_.plat.ms() - j.started_ms) / 1000) : 0u, rem < 0 ? "null" : std::to_string(rem * 60).c_str(), text));
+  return json("{\"job\":{\"file\":{\"name\":" + (j.active ? jstr(j.name) : std::string("null")) + fmtf(",\"size\":%u}},\"progress\":{\"completion\":%.2f,\"printTime\":%u,\"printTimeLeft\":%s},\"state\":\"%s\",\"printferry\":{\"state\":\"%s\",\"job\":%u,\"mode\":\"%s\",\"layer\":%d,\"layers\":%d}}",
+    (unsigned)s.size, s.size ? 100.0 * s.pos / s.size : 0.0, j.active ? (unsigned)((app_.plat.ms() - j.started_ms) / 1000) : 0u, rem < 0 ? "null" : std::to_string(rem * 60).c_str(), text,
+    s.job == Job::Idle ? "idle" : pr ? "printing" : pa ? "paused" : "unknown", j.active ? (unsigned)j.id : 0u, s.link == Link::Std ? "standard" : "enhanced", j.active ? app_.job_layer(j, s) + 1 : 0, j.active && j.meta ? (int)j.meta->layers.size() : 0));      // printferry：給縮時攝影用
 }
 
 Reply Api::handle(Req &r) {
@@ -355,6 +370,8 @@ Reply Api::handle(Req &r) {
   if (p == "/api/temps") return json(app_.temps_json());
   if (p == "/api/history") return json(app_.history_json());
   if (p == "/api/stats") return json(app_.stats_json());
+  if (p == "/api/spools") return json(app_.spools_json());
+  if (p == "/api/queue") return json(app_.queue_json());
   if (p == "/api/settings") return settings_get();
   if (p == "/api/tune") { OpResult o; const std::string t = app_.tune_json(o); return o.ok ? json(t) : err(409, o.msg); }
   if (p == "/api/wifi/scan") return json(app_.plat.scan_json());

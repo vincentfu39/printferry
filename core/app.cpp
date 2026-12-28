@@ -1,6 +1,6 @@
 #include "app.h"
 #include "testprint.h"
-#include "cJSON.h"
+#include "cj.h"
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -42,19 +42,6 @@ bool read_file(const std::string &path, std::string &out, size_t max) {
   return ok;
 }
 
-static std::string js(const cJSON *o, const char *k, const std::string &d = "") {
-  const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
-  return cJSON_IsString(v) ? v->valuestring : d;
-}
-static double jn(const cJSON *o, const char *k, double d) {
-  const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
-  return cJSON_IsNumber(v) && std::isfinite(v->valuedouble) ? v->valuedouble : d;
-}
-static bool jb(const cJSON *o, const char *k, bool d) {
-  const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, k);
-  return cJSON_IsBool(v) ? cJSON_IsTrue(v) : d;
-}
-
 App::App(Platform &p, SdPort &sd, Printer &printer) : plat(p), pr(printer), sd_(sd) {
   pr.on_job = [this](const JobEvent &e) { on_job(e); };
   uint32_t r = 0; plat.random((uint8_t *)&r, sizeof r); pr.seed(r);
@@ -62,7 +49,7 @@ App::App(Platform &p, SdPort &sd, Printer &printer) : plat(p), pr(printer), sd_(
 }
 
 void App::begin() {
-  load_settings(); load_history(); wiz_load(); left_read();
+  load_settings(); unread_ = (1 << RECS) - 1; job_known_ = !::access(dir("job.json").c_str(), F_OK); load_records(); wiz_load(); left_read();
   std::string t; if (!read_file(dir("nometa.json"), t)) return;
   cJSON *a = cJSON_Parse(t.c_str());
   { std::lock_guard<std::mutex> l(m_); for (const cJSON *o = a ? a->child : nullptr; o; o = o->next) no_meta_.insert({(uint32_t)jn(o, "size", 0), js(o, "name")}); }
@@ -84,6 +71,9 @@ void App::load_settings() {
   s.mqtt_on = jb(o, "mqtt_on", false); s.mqtt_host = js(o, "mqtt_host"); s.mqtt_port = (int)jn(o, "mqtt_port", 1883);
   s.mqtt_user = js(o, "mqtt_user"); s.mqtt_pass = js(o, "mqtt_pass"); s.camera = js(o, "camera");
   s.ntfy_on = jb(o, "ntfy_on", false); s.ntfy_server = js(o, "ntfy_server", s.ntfy_server); s.ntfy_topic = js(o, "ntfy_topic");
+  s.first_on = jb(o, "first_on", true); s.photo_on = jb(o, "photo_on", false); s.snap = js(o, "snap");
+  s.svc_h[0] = in("svc_oil", 100, 0, 10000); s.svc_h[1] = in("svc_belt", 200, 0, 10000); s.svc_h[2] = in("svc_nozzle", 500, 0, 10000);
+  s.watts = in("watts", 0, 0, 5000); s.kwh = std::max(0.0, std::min(100000.0, jn(o, "kwh", 0))); s.cur = js(o, "cur", s.cur);
   s.off_on = jb(o, "off_on", false); s.off_url = js(o, "off_url"); s.lang = js(o, "lang") == "en" ? "en" : "zh";
   cJSON_Delete(o);
   std::lock_guard<std::mutex> l(m_); cfg_ = s; note_config(s);
@@ -96,6 +86,8 @@ bool App::save_settings(const Settings &s, bool network) {
     ",\"api_key\":" + jstr(s.api_key) + ",\"mqtt_on\":" + (s.mqtt_on ? "true" : "false") + ",\"mqtt_host\":" + jstr(s.mqtt_host) +
     ",\"mqtt_port\":" + std::to_string(s.mqtt_port) + ",\"mqtt_user\":" + jstr(s.mqtt_user) + ",\"mqtt_pass\":" + jstr(s.mqtt_pass) +
     ",\"camera\":" + jstr(s.camera) + ",\"ntfy_on\":" + (s.ntfy_on ? "true" : "false") + ",\"ntfy_server\":" + jstr(s.ntfy_server) + ",\"ntfy_topic\":" + jstr(s.ntfy_topic) +
+    ",\"first_on\":" + (s.first_on ? "true" : "false") + ",\"photo_on\":" + (s.photo_on ? "true" : "false") + ",\"snap\":" + jstr(s.snap) +
+    fmtf(",\"svc_oil\":%d,\"svc_belt\":%d,\"svc_nozzle\":%d,\"watts\":%d,\"kwh\":%.4f", s.svc_h[0], s.svc_h[1], s.svc_h[2], s.watts, s.kwh) + ",\"cur\":" + jstr(s.cur) +
     ",\"off_on\":" + (s.off_on ? "true" : "false") + ",\"off_url\":" + jstr(s.off_url) + ",\"lang\":" + jstr(s.lang) + "}";
   if (!write_file_atomic(dir("settings.json"), j)) return false;
   { std::lock_guard<std::mutex> l(m_); cfg_ = s; note_config(s); }
@@ -264,7 +256,7 @@ static std::string label(const std::string &n) {
   const std::string l = lower(n);
   return l == lower(SHAPER_NAME) ? "共振補償測試塔" : l == lower(ADVANCE_NAME) ? "線性擠出測試線" : l == lower(SDTEST_NAME) ? "SD 卡測試" : n;
 }
-static const char *UNSAVED = "（紀錄還沒存進板子，會自動再試；暫時不要拔電）";
+const char *UNSAVED = "（紀錄還沒存進板子，會自動再試；暫時不要拔電）";
 struct Defer { std::function<void()> f; bool on = true; ~Defer() { if (on) f(); } };
 
 OpResult App::upload_begin(const std::string &raw, int64_t expected, int64_t need, bool own) {
@@ -396,7 +388,7 @@ bool App::test_file(const std::string &sfn) {
 static bool has_unsupported(const CmdResult &r) { return r.refused == "unsupported"; }
 
 // 先在板子裡記下正在寫哪個檔案：中途斷電或斷線，下次連上就把那個不完整的檔案刪掉
-static bool valid_sfn(const std::string &s);
+bool valid_sfn(const std::string &s);
 static const char *LEFT_BAD = "板子讀不到「沒傳完的檔案」紀錄，或是紀錄太多了。不知道哪個檔案不完整，所以先不能列印或傳檔。請到「檔案」頁處理";
 // 在檔案清單裡找根目錄的檔案。只讀不開，不會動到印表機目前打開的檔案。清單沒收完整就是 Unknown
 App::Gone App::sd_listed(const std::string &sfn, uint32_t &size) {
@@ -523,8 +515,8 @@ OpResult App::std_upload(const std::string &name, int64_t) {
   static const char *NO_DISK = "板子的內部儲存寫不進去，沒有開始傳檔";
   std::string why;
   // 舊的零件圖先作廢，檔案換掉之後才不會停錯零件
-  if (!drop_metas(up_.sfn)) return {false, NO_DISK};
-  forget_file(up_.sfn); up_.unsaved = !flush_records(true);
+  if (!drop_metas(up_.sfn) || !forget_saved(up_.sfn)) return {false, NO_DISK};
+  up_.unsaved = !flush_records(true);
   pr.idle_cmd("M21", 15000);
   // 同名的舊檔先刪掉，才記下「正在寫這個檔案」：之後任何時候重開，照紀錄刪掉的一定是沒傳完的，不會是好的檔案
   left_read(); { std::lock_guard<std::mutex> l(m_); if (left_bad_) return {false, LEFT_BAD}; }
@@ -541,7 +533,7 @@ OpResult App::std_upload(const std::string &name, int64_t) {
   up_.scan->lines = [this](const std::string &l) { if (pr.save_line(l)) return true; up_.err = "傳到一半印表機沒有回應，或一直收到錯誤的資料"; return false; };
   return {true, ""};
 }
-OpResult App::std_finish(bool print, std::string *sfn_out) {      // upload_finish 已經備好收尾
+OpResult App::std_finish(bool print, std::string *sfn_out, uint32_t *size_out) {      // upload_finish 已經備好收尾
   if (!up_.scan->finish()) return {false, !up_.scan->bad.empty() ? up_.scan->bad : up_.err.empty() ? "寫入 SD 卡失敗" : up_.err};
   auto meta = std::make_shared<GcodeMeta>(std::move(up_.scan->meta()));
   if (!meta->has_motion) return {false, "這個檔案裡沒有列印內容，請確認是切片後的 G-code"};
@@ -561,6 +553,7 @@ OpResult App::std_finish(bool print, std::string *sfn_out) {      // upload_fini
     files_.erase(std::remove_if(files_.begin(), files_.end(), [&](const FileEntry &f) { return f.sfn == sfn; }), files_.end());
     files_.push_back({sfn, name, size, kept, meta->est_sec, (int)meta->objects.size()}); files_ok_ = false; }
   if (sfn_out) *sfn_out = sfn;
+  if (size_out) *size_out = size;
   OpResult res{true, "已傳到印表機 SD 卡"};
   // 檢查碼只有 8 位元，壞得多的時候會有漏網的。雜訊多就不自動開始
   const uint32_t bad = pr.save_noise();
@@ -607,11 +600,11 @@ bool App::upload_drop() noexcept {
 
 void App::upload_abort() { if (up_.active) upload_drop(); }
 
-OpResult App::upload_finish(bool print, std::string *sfn_out) {
+OpResult App::upload_finish(bool print, std::string *sfn_out, uint32_t *size_out) {
   if (!up_.active) return {false, "沒有進行中的傳檔"};
   Defer drop{[this] { upload_drop(); }};
   if (up_.received == 0) return {false, "檔案是空的"};
-  if (up_.serial) return std_finish(print, sfn_out);
+  if (up_.serial) return std_finish(print, sfn_out, size_out);
   if (!up_.scan->finish() || !flush_upload(true)) return {false, up_.err.empty() ? "寫入 SD 卡失敗" : up_.err};
   auto meta = std::make_shared<GcodeMeta>(std::move(up_.scan->meta()));
   if (!meta->has_motion) return {false, "這個檔案裡沒有列印內容，請確認是切片後的 G-code"};
@@ -633,7 +626,7 @@ OpResult App::upload_finish(bool print, std::string *sfn_out) {
     // 上次的備份還沒收拾好就不能再用同一個備份檔名，否則會弄丟其中一份
     if (!up_.swap_ok) return bad("SD 卡上有一份沒收拾完的備份 XLBOLD.BAK，沒有取代同名檔案；請換個檔名，或用電腦確認後刪除它");
     if (!card_name(name, sfn0)) return bad(NO_NAME);
-    if (!drop_metas(sfn0)) return bad(NO_META);
+    if (!drop_metas(sfn0) || !forget_saved(sfn0)) return bad(NO_META);
   }
   // 換檔之前先在板子裡記下「這個大小的檔案不顯示零件圖」，全部確認完才解除。中途斷電，重開之後也還有效
   if (!block_meta(size, name) || (replace && !block_meta(was, name))) { unmark(); return bad(NO_META); }
@@ -647,7 +640,7 @@ OpResult App::upload_finish(bool print, std::string *sfn_out) {
   }
   up_.made = false;
   const bool named = card_name(name, sfn);
-  if (!named || !drop_metas(sfn)) {          // 不能確定新檔案不會配到舊圖：換回原來的檔案，每一步都要確認成功
+  if (!named || !drop_metas(sfn) || !forget_saved(sfn)) {      // 不能確定新檔案不會配到舊圖或舊紀錄：換回原來的檔案，每一步都要確認成功
     if (!::unlink(final.c_str()) && (!replace || !::rename(old.c_str(), final.c_str()))) {
       std::string back; if (replace) ::unlink(rec.c_str());
       if (!replace || (card_name(name, back) && back == sfn0)) unmark();
@@ -657,7 +650,7 @@ OpResult App::upload_finish(bool print, std::string *sfn_out) {
     return {false, replace ? "檔案只換到一半，卡片上這個檔案可能是新的，也可能不見了。請先不要列印它，重新傳一次；舊檔案留在 XLBOLD.BAK" : "檔案沒有完整處理好。請先不要列印它，重新傳一次"};
   }
   if (replace && !::unlink(old.c_str())) ::unlink(rec.c_str());
-  forget_file(sfn); up_.unsaved = !flush_records(true);
+  up_.unsaved = !flush_records(true);
   unblock_meta(name);
   const bool kept = save_meta(sfn, size, name, *meta);
   up_.mounted = false;
@@ -667,6 +660,7 @@ OpResult App::upload_finish(bool print, std::string *sfn_out) {
     files_.erase(std::remove_if(files_.begin(), files_.end(), [&](const FileEntry &f) { return f.sfn == sfn; }), files_.end());
     files_.push_back({sfn, name, size, kept, meta->est_sec, (int)meta->objects.size()}); files_ok_ = false; }
   if (sfn_out) *sfn_out = sfn;
+  if (size_out) *size_out = size;
   if (!retire(sfn)) up_.unsaved = true;
   if (!back) return {false, std::string("檔案已寫入，但印表機沒有重新載入 SD 卡；請在印表機螢幕按「載入儲存卡」") + (up_.unsaved ? UNSAVED : "")};
   OpResult res{true, "已傳到印表機 SD 卡"};
@@ -679,7 +673,7 @@ OpResult App::upload_finish(bool print, std::string *sfn_out) {
   return res;
 }
 
-static bool valid_sfn(const std::string &s) {
+bool valid_sfn(const std::string &s) {
   if (s.empty() || s.size() > 64) return false;          // 加上編號後要放得進印表機一行 95 個字元
   for (unsigned char c : s) if (c <= ' ' || c == 0x7F || strchr("\"*:<>?|;\\", c)) return false;
   const std::string l = lower(s);
@@ -688,7 +682,8 @@ static bool valid_sfn(const std::string &s) {
 }
 
 // 需持有 flow_。印表機會自己確認閒置、檔案存在、大小相同，才一次完成選檔與開始
-OpResult App::start_on_printer(const std::string &sfn, uint32_t size) {
+OpResult App::start_on_printer(const std::string &sfn, uint32_t size, uint32_t queued) {
+  if (!queued) { std::lock_guard<std::mutex> l(m_); queue_settle(); if (queue_wait_) return {false, "印表機還沒回答上一次的開始要求，請稍等"}; }      // 一次只等一個，才不會把別的結果當成它的
   bool dirty; { std::lock_guard<std::mutex> l(m_); dirty = wiz_.dirty; }
   if (dirty && !wiz_own_ && !wiz_restore()) return {false, "校正時改過的參數還沒還原，沒有開始列印；請稍後再試"};
   { std::lock_guard<std::mutex> l(m_); next_sfn_ = sfn; next_size_ = size; next_name_ = sfn; for (auto &f : files_) if (f.sfn == sfn) next_name_ = f.name; }
@@ -700,16 +695,16 @@ OpResult App::start_on_printer(const std::string &sfn, uint32_t size) {
     if (!same) return {false, o.has("File opened") ? "SD 卡上的檔案大小和清單不同，請重新讀取檔案清單" : "印表機打不開這個檔案"};
     const CmdResult g = pr.idle_cmd("M24", 15000);
     if (!g.ok() && g.status != CmdStatus::Pending) return {false, g.why()};
-    return {true, "開始列印"};
+    return {true, g.ok() ? "開始列印" : "已要求開始列印", !g.ok()};
   }
   const CmdResult r = pr.idle_cmd(fmtf("M7995 S%u /", (unsigned)size) + sfn, 15000);
-  if (r.status == CmdStatus::Pending) return {true, "已要求開始列印"};
+  if (r.status == CmdStatus::Pending) return {true, "已要求開始列印", true};
   if (!r.ok()) return {false, r.why()};
   pr.refresh();
   return {true, "開始列印"};
 }
 
-OpResult App::start_file(const std::string &from, uint32_t want) {
+OpResult App::start_file(const std::string &from, uint32_t want, uint32_t queued) {
   const std::string sfn = from.substr(std::min(from.size(), from.find_first_not_of('/')));      // 前面多一個斜線也是同一個檔案
   if (!valid_sfn(sfn)) return {false, "檔名不正確或資料夾太深"};
   if (test_file(sfn)) return {false, "這是校正用的測試件，請從「校正」頁重新開始，參數才會自動還原"};
@@ -723,7 +718,16 @@ OpResult App::start_file(const std::string &from, uint32_t want) {
   // 從紀錄再印一次：印表機會自己確認檔案還在、大小也相同
   if (want) { if (size && size != want) return {false, "SD 卡裡的這個檔案已經換過了，請到「檔案」頁選擇"}; size = want; }
   if (!size) return {false, "清單裡沒有這個檔案，請先重新讀取"};
-  return start_on_printer(sfn, size);
+  {
+    std::lock_guard<std::mutex> l(m_);
+    queue_settle(); if (queue_wait_) return {false, "印表機還沒回答上一次的開始要求，請稍等"};
+    // 等輪到自己的時候，檔案可能剛被換掉
+    if (queued && std::none_of(queue_.begin(), queue_.end(), [&](const Queued &q) { return q.id == queued && q.sfn == sfn && q.size == want; })) return {false, "佇列裡的這個檔案已經換過了，請看最新的畫面"};
+    queue_wait_ = queued;
+  }
+  const OpResult r = start_on_printer(sfn, size, queued);
+  if (queued && !r.pending) { std::lock_guard<std::mutex> l(m_); queue_wait_ = 0; }
+  return r;
 }
 
 OpResult App::delete_file(const std::string &sfn) {
@@ -773,7 +777,7 @@ bool App::refresh_files(OpResult &res) {
 
 // ---------------------------------------------------------------- 列印工作
 // 切片軟體沒寫重量時用長度估算（1.75 mm、PLA 密度）
-static float grams_of(const GcodeMeta &m) { return m.filament_g > 0 ? m.filament_g : m.filament_mm * 2.405f * 1.24f / 1000; }
+float App::grams_of(const GcodeMeta &m) { return m.filament_g > 0 ? m.filament_g : m.filament_mm * 2.405f * 1.24f / 1000; }
 static std::string reason_en(const std::string &w) {
   static const char *T[][2] = {{"手動停止", "stopped by you"}, {"在印表機上停止", "stopped at the printer"}, {"印表機重新啟動", "the printer restarted"}, {"印表機緊急停止", "emergency stop"}};
   for (auto &t : T) if (w == t[0]) return t[1];
@@ -789,24 +793,28 @@ void App::on_job(const JobEvent &e) {
       h.ok = e.completed; h.why = e.reason; h.grams = job_.meta ? grams_of(*job_.meta) : 0;
       const uint32_t total = e.size ? e.size : job_.size; const double used = h.ok ? h.grams : total ? h.grams * std::min(1.0, (double)e.pos / total) : 0;      // 沒印完就照進度算
       h.cancelled = __builtin_popcount(job_.cancelled); if (job_.exact && !test_file(job_.sfn)) { h.sfn = job_.sfn; h.size = job_.size; }
-      stats_.jobs++; stats_.ok += h.ok; stats_.secs += h.secs; stats_.svc_secs += h.secs; stats_.grams += used; if (stats_.spool >= 0) stats_.spool = std::max(0.0, stats_.spool - used);
+      stats_.jobs++; stats_.ok += h.ok; stats_.secs += h.secs; stats_.grams += used; charge(used);
       const bool E = cfg_.lang == "en"; const unsigned hh = h.secs / 3600, mm = h.secs / 60 % 60;
       const std::string n = h.name.empty() ? E ? "This print" : "這次列印" : h.name.substr(0, h.name.rfind('.'));
-      if (h.ok) notice(E ? "Print finished" : "印完了", n + (E ? " took " + (hh ? fmtf("%u h ", hh) : "") + fmtf("%u min", mm) : "，花了 " + (hh ? fmtf("%u 小時 ", hh) : "") + fmtf("%u 分", mm)), false);
+      if (const double e = h.secs / 3600.0 * cfg_.hourly(); job_.paid > 0 || e > 0) { h.cost = (float)(job_.paid + e); stats_.cost += h.cost; }
+      wear(h.secs, E);
+      const size_t q = queue_.size(); const std::string more = !q ? "" : fmtf(E ? ". %u more in the queue: clear the bed, then start the next one" : "。佇列裡還有 %u 個，清空床面後就可以開始下一個", (unsigned)q);
+      if (h.ok) notice(E ? "Print finished" : "印完了", n + (E ? " took " + (hh ? fmtf("%u h ", hh) : "") + fmtf("%u min", mm) : "，花了 " + (hh ? fmtf("%u 小時 ", hh) : "") + fmtf("%u 分", mm)) + more, false, true);
       else if (h.why != "手動停止" && h.why != "印表機緊急停止") notice(E ? "Print did not finish" : "沒有印完", n + (E ? ": " + reason_en(h.why) : "：" + h.why), true);     // 自己按的停止不用通知；緊急停止另外會通知
       if (wiz_.st == Wiz::Print) { if (!wiz_.result) wiz_.result = h.ok ? 1 : 2; }
       else if (h.ok && pr.state().link == Link::Ok && cfg_.off_on && !cfg_.off_url.empty() && wiz_.st == Wiz::None) { off_pending_ = true; off_cool_ = 0; off_epoch_ = pr.state().epoch; }      // 校正還沒選好就不關
       hist_.insert(hist_.begin(), h); if (hist_.size() > 50) hist_.pop_back();
       hist_dirty_ = stats_dirty_ = true;
     }
-    job_ = JobInfo(); find_pending_ = false; job_dirty_ = true;
+    queue_taken();
+    job_ = JobInfo(); find_pending_ = job_known_ = false; job_dirty_ = job_old_ = true; if (paid_.charged > 0) { paid_ = Paid(); spool_dirty_ = true; }
     return;
   }
   std::lock_guard<std::mutex> l(m_);
-  job_ = JobInfo(); job_.active = true; job_.id = e.id; off_pending_ = false;
+  job_ = JobInfo(); job_.active = true; job_.id = e.id; off_pending_ = job_known_ = false;
   if (wiz_.st == Wiz::Print) wiz_.job = e.id;
   job_.started = plat.now(); job_.started_ms = plat.ms();
-  if (e.type == JobEvent::Started) job_dirty_ = true;       // 新的列印，舊的取消紀錄作廢
+  if (e.type == JobEvent::Started) { job_dirty_ = true; if (paid_.charged > 0) { paid_ = Paid(); spool_dirty_ = true; } }      // 新的列印，舊的紀錄作廢
   find_pending_ = true; find_restored_ = e.type == JobEvent::Found; find_tries_ = 0;
 }
 
@@ -816,9 +824,11 @@ void App::find_job() {
   uint32_t id; { std::lock_guard<std::mutex> l(m_); id = job_.id; }
   const PState ps = pr.state();
   if (!ps.job_id || ps.job_id != id) return;
-  std::string sfn, lng, t; uint32_t size = ps.size; time_t started = 0; bool mine = false, exact = false;
-  if (read_file(dir("job.json"), t)) if (cJSON *o = cJSON_Parse(t.c_str())) {
+  std::string sfn, lng, t; uint32_t size = ps.size; time_t started = 0; bool mine = false, exact = false; std::string was; uint32_t was_size = 0; time_t was_at = 0;
+  bool old; { std::lock_guard<std::mutex> l(m_); old = job_old_; }
+  if (!old && read_file(dir("job.json"), t)) if (cJSON *o = cJSON_Parse(t.c_str())) {
     if (jn(o, "id", 0) == (double)id) { mine = true; sfn = js(o, "sfn"); size = (uint32_t)jn(o, "size", 0); started = (time_t)jn(o, "started", 0); exact = jb(o, "exact", false); }
+    else if (jb(o, "exact", false)) { was = js(o, "sfn"); was_size = (uint32_t)jn(o, "size", 0); was_at = (time_t)jn(o, "started", 0); }
     cJSON_Delete(o);
   }
   if (!mine) {
@@ -845,7 +855,8 @@ void App::find_job() {
   std::shared_ptr<GcodeMeta> m; if (exact) m = find_meta(key, size, &nm);      // 不確定是哪個檔案就不顯示零件，免得停錯
   std::lock_guard<std::mutex> l(m_);
   if (!job_.active || job_.id != id) return;
-  job_.sfn = key; job_.size = size; job_.meta = m; job_.exact = exact;
+  job_.sfn = key; job_.size = size; job_.meta = m; job_.exact = exact; const bool same = adopt_paid(pr.state()); queue_taken();
+  if (!mine && same && find_restored_ && exact && pr.state().link == Link::Std && was == key && was_size == size) started = was_at;      // 標準模式重開後編號會換：同一個檔案，接著算時間
   job_.name = !nm.empty() ? nm : !asked.empty() ? asked : !lng.empty() ? lng : sfn;
   job_.name = label(job_.name);
   if (started) {
@@ -856,23 +867,32 @@ void App::find_job() {
   find_pending_ = false;
   save_job();
   const float need = m ? grams_of(*m) : 0;
-  if (!mine && !find_restored_ && stats_.spool >= 0 && need > stats_.spool) {
-    const bool E = cfg_.lang == "en";
-    notice(E ? "Filament may run out" : "線材可能不夠", fmtf(E ? "This print needs %.0f g and the spool has about %.0f g left" : "這次要用 %.0f g，這捲大約只剩 %.0f g", need, stats_.spool), true);
+  const Spool *sp = spool_in_use(); const bool E = cfg_.lang == "en";
+  if (!mine && !find_restored_ && sp && m && !same_material(m->filament_type, sp->material))
+    notice(E ? "Different filament" : "線材種類不同", fmtf(E ? "This file was sliced for %s, but the spool in use is %s" : "這個檔案是用 %s 切片的，但使用中的線材是 %s", m->filament_type.c_str(), sp->material.c_str()), true);
+  if (!mine && !find_restored_ && sp && need > sp->left) {
+    notice(E ? "Filament may run out" : "線材可能不夠", fmtf(E ? "This print needs %.0f g and the spool has about %.0f g left" : "這次要用 %.0f g，這捲大約只剩 %.0f g", need, sp->left), true);
   }
 }
 
 std::string App::stats_str(const Stats &s) {
-  return fmtf("{\"jobs\":%u,\"ok\":%u,\"secs\":%.0f,\"grams\":%.1f,\"svc_secs\":%.0f,\"svc_at\":%lld,\"spool\":%.1f}", (unsigned)s.jobs, (unsigned)s.ok, s.secs, s.grams, s.svc_secs, (long long)s.svc_at, s.spool);
+  std::string o = fmtf("{\"jobs\":%u,\"ok\":%u,\"secs\":%.0f,\"grams\":%.1f,\"cost\":%.2f,\"svc\":[", (unsigned)s.jobs, (unsigned)s.ok, s.secs, s.grams, s.cost);
+  for (auto &v : s.svc) o += fmtf("%s[%.0f,%lld]", &v == s.svc ? "" : ",", v.secs, (long long)v.at);
+  return o + "]}";
 }
 bool App::flush_records(bool now) {
   std::lock_guard<std::mutex> io(io_m_);
-  std::string h, s, j; bool wh, ws, wj, gone = false;
+  std::string h, s, j, sp, q; bool wh, ws, wj, wp, wq, gone = false, late = false;
   {
     std::lock_guard<std::mutex> l(m_);
-    if (!(hist_dirty_ || stats_dirty_ || job_dirty_)) return true;
+    if (!(hist_dirty_ || stats_dirty_ || job_dirty_ || spool_dirty_ || queue_dirty_)) return true;
     if (!now && plat.ms() < flush_at_) return false;
-    wh = hist_dirty_; ws = stats_dirty_; wj = job_dirty_; hist_dirty_ = stats_dirty_ = job_dirty_ = false;
+    // 還讀不到的紀錄先不寫，等讀到之後合在一起再寫
+    auto take = [&](bool &d, Rec r) { const bool w = d && !unread(r); if (w) d = false; else late |= d; return w; };
+    wh = take(hist_dirty_, HIST); ws = take(stats_dirty_, STATS); wp = take(spool_dirty_, SPOOLS); wq = take(queue_dirty_, QUEUE); wj = job_dirty_; job_dirty_ = false;
+    if (late) flush_at_ = plat.ms() + 1000;
+    if (wp) { sp = spools_str(); if (paid_.charged > 0) { sp.pop_back(); sp += fmtf(",\"job\":{\"id\":%u,\"size\":%u,\"charged\":%.2f,\"paid\":%.4f,\"file\":", (unsigned)paid_.id, (unsigned)paid_.size, paid_.charged, paid_.paid) + jstr(paid_.sfn) + "}}"; } }
+    if (wq) q = queue_str();
     if (wh) { h = "["; for (size_t i = 0; i < hist_.size(); i++) h += (i ? "," : "") + hist_item(hist_[i]); h += "]"; }
     if (ws) s = stats_str(stats_);
     if (wj) {
@@ -881,15 +901,28 @@ bool App::flush_records(bool now) {
       else gone = !find_restored_;             // 重新連上、還沒查到檔案時，舊紀錄等一下要用
     }
   }
+  if (wp) wp = !write_file_atomic(dir("spools.json"), sp);      // 先寫這個：舊版的線材重量在 stats.json 裡，搬好了才能改寫它
+  if (wq) wq = !write_file_atomic(dir("queue.json"), q);
   if (wh) wh = !write_file_atomic(dir("history.json"), h);
-  if (ws) ws = !write_file_atomic(dir("stats.json"), s);
+  if (ws && !wp) ws = !write_file_atomic(dir("stats.json"), s);
+  const bool put = wj && (gone || !j.empty());
   if (wj) wj = gone ? ::unlink(dir("job.json").c_str()) && errno != ENOENT : !j.empty() && !write_file_atomic(dir("job.json"), j);
-  if (wh || ws || wj) { std::lock_guard<std::mutex> l(m_); hist_dirty_ |= wh; stats_dirty_ |= ws; job_dirty_ |= wj; flush_at_ = plat.ms() + 5000; return false; }      // 沒寫成功，等一下再試
-  return true;
+  if (put && !wj) { std::lock_guard<std::mutex> l(m_); job_old_ = false; }
+  if (wh || ws || wj || wp || wq) { std::lock_guard<std::mutex> l(m_); hist_dirty_ |= wh; stats_dirty_ |= ws; job_dirty_ |= wj; spool_dirty_ |= wp; queue_dirty_ |= wq; flush_at_ = plat.ms() + 5000; return false; }      // 沒寫成功，等一下再試
+  return !late;
 }
-void App::forget_file(const std::string &sfn) {
+bool App::forget_file(const std::string &sfn) {
   std::lock_guard<std::mutex> l(m_);
+  const bool all = !unread(HIST) && !unread(QUEUE);      // 要在同一次鎖定裡看：之後才讀進來的沒有清到
   for (auto &h : hist_) if (lower(h.sfn) == lower(sfn)) { h.sfn.clear(); h.size = 0; hist_dirty_ = true; }
+  for (auto &q : queue_) if (lower(q.sfn) == lower(sfn)) { q.sfn.clear(); q.size = 0; queue_dirty_ = true; queue_rev_++; }
+  return all;
+}
+
+bool App::forget_saved(const std::string &sfn) {
+  if (!forget_file(sfn)) return false;
+  flush_records(true);
+  std::lock_guard<std::mutex> l(m_); return !hist_dirty_ && !queue_dirty_;
 }
 
 // 印表機回報的遮罩，加上還沒送出的變更
@@ -910,9 +943,20 @@ int App::job_remaining_min(const JobInfo &j, const PState &s) const {
 }
 
 void App::tick() {
+  const uint64_t now = plat.ms();
+  if (unread_ && now >= rec_next_) { load_records(); rec_next_ = plat.ms() + rec_retry_ms; }
   flush_records();
   const PState s = pr.state();
-  const uint64_t now = plat.ms();
+  if (s.ready && s.job == Job::Idle) {
+    std::lock_guard<std::mutex> l(m_);
+    if (!job_.active && pr.state().job == Job::Idle) { if (job_known_) job_dirty_ = job_old_ = true; job_known_ = false; if (paid_.charged > 0) { paid_ = Paid(); spool_dirty_ = true; } }      // 沒連上的時候已經印完了
+  }
+  // 要求開始之後印表機很久才回答。拿得到 flow_ 表示要求的人已經不等了
+  bool held; { std::lock_guard<std::mutex> l(m_); held = queue_wait_; }
+  if (held && flow_.try_lock()) {
+    std::lock_guard<std::mutex> g(flow_, std::adopt_lock); std::lock_guard<std::mutex> l(m_);
+    queue_settle();
+  }
   if (s.has_temp && now - last_temp_ >= 5000) {
     last_temp_ = now;
     std::lock_guard<std::mutex> l(m_);
@@ -971,6 +1015,7 @@ void App::tick() {
   { std::lock_guard<std::mutex> l(m_);
     if (job_.active) job_.cancelled = object_view(job_);
     find = find_pending_ && job_.active; diff = job_.active && !find_pending_ && (job_.pend_on || job_.pend_off); }
+  first_layer(s);
   if (find && s.ready) { find_job(); flush_records(); }      // 一認出檔案就存，板子這時重開也接得回來
   if (diff && s.job == Job::Printing) sync_objects();
 }
@@ -1102,16 +1147,7 @@ OpResult App::console(const std::string &raw, uint32_t job) {
 }
 
 OpResult App::control(const std::string &op, const cJSON *b) {
-  if (op == "serviced") {
-    { std::lock_guard<std::mutex> l(m_); stats_.svc_secs = 0; stats_.svc_at = plat.now(); stats_dirty_ = true; }
-    return {true, flush_now() ? "已記下這次保養" : "已記下這次保養，但還沒存進板子，會自動再試；暫時不要拔電"};
-  }
-  if (op == "spool") {                            // 換上一捲線材，或不再記錄
-    const double v = jn(b, "grams", -2);
-    if (v != -1 && !(v >= 0 && v <= 20000)) return {false, "線材重量要在 0 到 20000 g"};
-    { std::lock_guard<std::mutex> l(m_); stats_.spool = v; stats_dirty_ = true; }
-    const std::string m = v < 0 ? "不再記錄線材用量" : "已記下線材重量"; return {true, m + (flush_now() ? "" : UNSAVED)};
-  }
+  { OpResult r; if (stock_op(op, b, r)) return r; }
   if (op == "off_release") {
     for (const uint64_t t = plat.ms(); !flow_.try_lock(); usleep(20000)) if (plat.ms() - t > 15000) return {false, "正在聯絡插座，請稍後再試"};
     std::lock_guard<std::mutex> g(flow_, std::adopt_lock); { std::lock_guard<std::mutex> l(m_); off_pending_ = false; }
@@ -1744,8 +1780,16 @@ std::string App::state_json() {
   if (s.plr) o += ",\"plr\":true";
   {
     std::lock_guard<std::mutex> l(m_);
-    if (stats_.spool >= 0) o += fmtf(",\"spool\":%.1f", stats_.spool);
-    if (stats_.spool >= 0 && j.active && j.meta && grams_of(*j.meta) > stats_.spool) o += ",\"short\":true";      // 用量印完才扣，所以直接和整份比
+    if (const Spool *sp = spool_in_use()) {
+      o += fmtf(",\"spool\":{\"id\":%u,\"left\":%.1f,\"price\":%.2f,\"name\":", (unsigned)sp->id, sp->left, sp->price) + jstr(sp->name) + ",\"material\":" + jstr(sp->material) + ",\"color\":" + jstr(sp->color) + "}";
+      if (j.active && j.meta && grams_of(*j.meta) - j.charged > sp->left) o += ",\"short\":true";      // 用量印完或換捲才扣
+    }
+    if (const double e = cfg_.hourly(); e > 0) o += fmtf(",\"elec\":%.4f", e);
+    if (cfg_.hourly() > 0 || spool_in_use()) o += ",\"cur\":" + jstr(cfg_.cur);
+    o += fmtf(",\"queue\":{\"n\":%u,\"rev\":%u", (unsigned)queue_.size(), (unsigned)queue_rev_);
+    if (!queue_.empty()) { const Queued &q = queue_[0]; o += fmtf(",\"next\":{\"id\":%u,\"size\":%u,\"file\":", (unsigned)q.id, (unsigned)q.size) + jstr(q.sfn) + ",\"name\":" + jstr(q.name) + "}"; }
+    o += "}";
+    { std::string due; static const char *K[] = {"oil", "belt", "nozzle"}; for (int i = 0; i < 3; i++) if (cfg_.svc_h[i] && stats_.svc[i].secs >= cfg_.svc_h[i] * 3600.0) due += (due.empty() ? "\"" : ",\"") + std::string(K[i]) + "\""; if (!due.empty()) o += ",\"due\":[" + due + "]"; }
     if (off_hold_) { if (s.halted) o += off_told_ ? ",\"off_wait\":2" : ",\"off_wait\":1"; }      // 2：該斷電卻沒有
     else if (off_pending_ && s.job == Job::Idle) o += fmtf(",\"off_in\":%d", off_cool_ ? (int)std::max<int64_t>(0, (int64_t)(off_cool_ + off_wait_ms - plat.ms()) / 1000) : -1);
     if (wiz_.st != Wiz::None) {
@@ -1763,9 +1807,9 @@ std::string App::state_json() {
   if (j.active && (!s.job_id || j.id == s.job_id)) {      // 剛換了一次列印：等兩邊一致再顯示，不能把舊的零件圖配上新的列印
     const int layer = job_layer(j, s);
     o += ",\"print\":{\"name\":" + jstr(j.name) + ",\"file\":" + jstr(j.sfn);
-    o += fmtf(",\"pos\":%u,\"size\":%u,\"progress\":%.4f,\"elapsed\":%u,\"remaining_min\":%d,\"layer\":%d,\"layers\":%d,\"object\":%d,\"cancelled\":[",
+    o += fmtf(",\"pos\":%u,\"size\":%u,\"progress\":%.4f,\"elapsed\":%u,\"remaining_min\":%d,\"layer\":%d,\"layers\":%d,\"object\":%d,\"charged\":%.2f,\"paid\":%.4f,\"cancelled\":[",
       (unsigned)s.pos, (unsigned)s.size, s.size ? (double)s.pos / s.size : 0.0, (unsigned)((plat.ms() - j.started_ms) / 1000), job_remaining_min(j, s),
-      layer + 1, j.meta ? (int)j.meta->layers.size() : 0, j.meta ? j.meta->obj_at(s.pos) : -1);
+      layer + 1, j.meta ? (int)j.meta->layers.size() : 0, j.meta ? j.meta->obj_at(s.pos) : -1, j.charged, j.paid);
     bool first = true;
     for (int i = 0; i < 32; i++) if (j.cancelled >> i & 1) { o += (first ? "" : ",") + std::to_string(i); first = false; }
     o += fmtf("],\"has_meta\":%s}", j.meta ? "true" : "false");
@@ -1817,24 +1861,39 @@ std::string App::files_json(bool refresh, OpResult &r) {
   return o + "]}";
 }
 
-void App::load_history() {
-  std::string t; cJSON *a = nullptr;
-  if (read_file(dir("history.json"), t)) a = cJSON_Parse(t.c_str());
-  std::lock_guard<std::mutex> l(m_);
-  for (cJSON *o = a ? a->child : nullptr; o; o = o->next)
-    hist_.push_back({js(o, "name"), (time_t)jn(o, "at", 0), (uint32_t)jn(o, "secs", 0), jb(o, "ok", false), js(o, "why"), (float)jn(o, "grams", 0), (int)jn(o, "cancelled", 0), js(o, "file"), (uint32_t)jn(o, "size", 0)});
-  cJSON_Delete(a);
-  if (!read_file(dir("stats.json"), t)) return;
-  if (cJSON *o = cJSON_Parse(t.c_str())) {
-    stats_.jobs = (uint32_t)jn(o, "jobs", 0); stats_.ok = (uint32_t)jn(o, "ok", 0); stats_.secs = jn(o, "secs", 0); stats_.grams = jn(o, "grams", 0);
-    stats_.svc_secs = jn(o, "svc_secs", 0); stats_.svc_at = (time_t)jn(o, "svc_at", 0); stats_.spool = jn(o, "spool", -1);
-    cJSON_Delete(o);
+void App::load_records() {
+  static const char *N[] = {"history.json", "stats.json", "spools.json", "queue.json"};
+  std::lock_guard<std::mutex> io(io_m_);
+  for (int i = 0; i < RECS; i++) {
+    if (!unread((Rec)i)) continue;
+    std::string t; const std::string p = dir(N[i]); int got = read_mark(p, t, 512 * 1024);
+    std::unique_ptr<cJSON, void (*)(cJSON *)> o(got > 0 ? cJSON_Parse(t.c_str()) : nullptr, cJSON_Delete);
+    const bool good = !got || (i == HIST || i == QUEUE ? cJSON_IsArray(o.get()) : cJSON_IsObject(o.get()) && (i != SPOOLS || cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(o.get(), "list"))));
+    if (!good) {
+      if (++rec_tries_[i] < 6 || ::rename(p.c_str(), (p + ".bad").c_str())) continue;
+      o.reset(); got = 0;
+      notice(en() ? "A record could not be read" : "有一份紀錄讀不到", fmtf(en() ? "%s was set aside and starts empty. Printing is not affected" : "%s 已另外保留，這份紀錄從空白開始。列印不受影響", N[i]), false);
+    }
+    if (i == SPOOLS && !got && unread(STATS)) continue;      // 舊版的線材重量在 stats.json 裡
+    std::lock_guard<std::mutex> l(m_);
+    if (i == HIST) {                             // 讀不到的這段時間又印了幾次：接在前面
+      for (const cJSON *e = o ? o->child : nullptr; e && hist_.size() < 50; e = e->next)
+        hist_.push_back({js(e, "name"), (time_t)jn(e, "at", 0), (uint32_t)jn(e, "secs", 0), jb(e, "ok", false), js(e, "why"), (float)jn(e, "grams", 0), (int)jn(e, "cancelled", 0), js(e, "file"), (uint32_t)jn(e, "size", 0), (float)jn(e, "cost", -1)});
+    } else if (i == STATS) {
+      const cJSON *c = o.get(), *v = cJSON_GetObjectItemCaseSensitive(c, "svc");
+      stats_.jobs += (uint32_t)jn(c, "jobs", 0); stats_.ok += (uint32_t)jn(c, "ok", 0); stats_.secs += jn(c, "secs", 0); stats_.grams += jn(c, "grams", 0); stats_.cost += std::max(0.0, jn(c, "cost", 0));
+      old_spool_ = jn(c, "spool", -1);           // 0.4 以前只記一捲，重量放在這裡
+      for (int k = 0; k < 3; k++) {
+        const cJSON *e = cJSON_GetArrayItem(v, k), *x = cJSON_GetArrayItem(e, 0), *y = cJSON_GetArrayItem(e, 1);
+        stats_.svc[k].secs += cJSON_IsNumber(x) ? x->valuedouble : jn(c, "svc_secs", 0); stats_.svc[k].at = (time_t)(cJSON_IsNumber(y) ? y->valuedouble : jn(c, "svc_at", 0));
+      }
+    } else if (i == SPOOLS) load_spools(o.get()); else load_queue(o.get());
+    unread_ &= ~(1 << i);
   }
 }
 std::string App::hist_item(const Hist &h) {
-  return "{\"name\":" + jstr(h.name) + fmtf(",\"at\":%lld,\"secs\":%u,\"ok\":%s,\"grams\":%.2f,\"cancelled\":%d,\"size\":%u,\"file\":", (long long)h.at, (unsigned)h.secs, h.ok ? "true" : "false", h.grams, h.cancelled, (unsigned)h.size) + jstr(h.sfn) + ",\"why\":" + jstr(h.why) + "}";
+  return "{\"name\":" + jstr(h.name) + fmtf(",\"at\":%lld,\"secs\":%u,\"ok\":%s,\"grams\":%.2f,\"cancelled\":%d,\"size\":%u,\"file\":", (long long)h.at, (unsigned)h.secs, h.ok ? "true" : "false", h.grams, h.cancelled, (unsigned)h.size) + jstr(h.sfn) + ",\"why\":" + jstr(h.why) + (h.cost >= 0 ? fmtf(",\"cost\":%.2f}", h.cost) : "}");
 }
-std::string App::stats_json() { std::lock_guard<std::mutex> l(m_); return stats_str(stats_); }
 std::string App::history_json() {
   std::lock_guard<std::mutex> l(m_);
   std::string o = "[";
@@ -1861,19 +1920,23 @@ void App::note_config(const Settings &s) {      // 需持有 m_，寫設定和�
   std::lock_guard<std::mutex> l(note_m_);
   const bool on = s.ntfy_on && !s.ntfy_topic.empty();
   if (on != note_to_.on || s.ntfy_server != note_to_.server || s.ntfy_topic != note_to_.topic) { notes_.clear(); note_gen_++; }
-  note_to_ = {on, s.ntfy_server, s.ntfy_topic, s.name};
+  note_to_ = {on, s.ntfy_server, s.ntfy_topic, s.name, s.photo_on ? s.snap : ""};
 }
-void App::notice(const std::string &title, const std::string &body, bool urgent) {      // 只排進佇列，不等網路
+void App::notice(const std::string &title, const std::string &body, bool urgent, bool photo) {      // 只排進佇列，不等網路
   std::lock_guard<std::mutex> l(note_m_);
   if (!note_to_.on) return;
   if (notes_.size() >= 8) {                      // 滿了先丟最舊的一般通知
     auto i = std::find_if(notes_.begin(), notes_.end(), [](const Notice &n) { return !n.urgent; });
     notes_.erase(i == notes_.end() ? notes_.begin() : i);
   }
-  notes_.push_back({title, body, urgent, 0, 0});
+  notes_.push_back({title, body, urgent, 0, 0, photo});
 }
 Platform::Push App::send_notice(const NoteTo &to, const std::string &title, const std::string &body, bool urgent, std::string &err) {
   return plat.push(to.server, "{\"topic\":" + jstr(to.topic) + ",\"title\":" + jstr(to.name + (en() ? ": " : "：") + title) + ",\"message\":" + jstr(body) + fmtf(",\"priority\":%d}", urgent ? 4 : 3), err);
+}
+Platform::Push App::send_photo(const NoteTo &to, const std::string &title, const std::string &body, std::string &err) {
+  const std::string u = to.server + "/" + to.topic + "?priority=3&filename=printer.jpg&title=" + url_encode(to.name + (en() ? ": " : "：") + title) + "&message=" + url_encode(body);
+  return plat.photo(to.snap, u, err) ? Platform::Push::Ok : Platform::Push::Rejected;
 }
 void App::notify_tick() {
   off_tick();
@@ -1886,6 +1949,7 @@ void App::notify_tick() {
     n = *best; notes_.erase(best); to = note_to_; gen = note_gen_;
   }
   std::string err;
+  if (n.photo && !to.snap.empty()) { if (send_photo(to, n.title, n.body, err) == Platform::Push::Ok) return; n.photo = false; }      // 照片沒送成就只送文字
   if (send_notice(to, n.title, n.body, n.urgent, err) != Platform::Push::Retry || ++n.tries >= 20) return;
   n.next = plat.ms() + 30000;                    // 網路暫時不通：每 30 秒再試，約 10 分鐘後放棄
   std::lock_guard<std::mutex> l(note_m_);
@@ -1896,6 +1960,7 @@ OpResult App::notify_test() {
   std::string err;
   if (!to.on) return {false, "請先打開手機通知並儲存"};
   if (send_notice(to, en() ? "Test" : "測試通知", en() ? "If you can read this, notifications work" : "收到這則就表示設定好了", false, err) != Platform::Push::Ok) return {false, "通知沒有送出：" + err};
+  if (!to.snap.empty() && send_photo(to, en() ? "Test photo" : "測試照片", en() ? "Photos work too" : "照片也設定好了", err) != Platform::Push::Ok) return {false, "文字通知已送出，但照片沒有成功：" + err};
   return {true, "已送出測試通知，請看手機"};
 }
 

@@ -24,6 +24,7 @@ struct SimPlatform : xlb::Platform {
   void restart() override { restarts++; }
   std::mutex pm; std::vector<std::string> pushed; std::atomic<int> push_result{0};      // 0 成功 1 暫時失敗 2 被拒絕
   Push push(const std::string &url, const std::string &json, std::string &err) override { if (push_result) { err = "模擬失敗"; return push_result == 1 ? Push::Retry : Push::Rejected; } std::lock_guard<std::mutex> l(pm); pushed.push_back(url + " " + json); return Push::Ok; }
+  std::vector<std::string> photos; std::atomic<int> photo_result{0}; bool photo(const std::string &cam, const std::string &url, std::string &err) override { if (photo_result) { err = "連不到攝影機"; return false; } std::lock_guard<std::mutex> l(pm); photos.push_back(cam + " " + url); return true; }
   std::atomic<bool> offline{false}, settled{true}; bool link_settled() override { return settled; } bool reach(const std::string &, std::string &err) override { if (offline) err = "連不到智慧插座"; return !offline; }
   std::atomic<int> fetch_result{0}; std::function<void()> on_fetch; std::vector<std::string> fetched; Push fetch(const std::string &url, std::string &err) override { if (on_fetch) on_fetch(); if (fetch_result) { err = "模擬失敗"; return fetch_result == 1 ? Push::Retry : Push::Rejected; } std::lock_guard<std::mutex> l(pm); fetched.push_back(url); return Push::Ok; }
   bool ota_begin(std::string &) override { otabuf.clear(); return true; }

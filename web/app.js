@@ -3,7 +3,7 @@
 const store = { get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch (e) { } } };
 const LANG = (() => { const q = new URLSearchParams(location.search).get('lang'); if (q === 'zh' || q === 'en') store.set('lang', q); const v = store.get('lang'); return v === 'zh' || v === 'en' ? v : /^zh/i.test(navigator.language) ? 'zh' : 'en'; })();
 document.documentElement.lang = LANG === 'en' ? 'en' : 'zh-Hant';
-const tr = LANG === 'en' ? translate : s => s, raw = s => document.createTextNode(s), join = (...a) => raw(a.filter(Boolean).map(tr).join(LANG === 'en' ? ', ' : '，'));
+const tr = LANG === 'en' ? translate : s => s, raw = s => document.createTextNode(s), join = (...a) => raw(a.filter(Boolean).map(x => x.nodeType ? x.textContent : tr(x)).join(LANG === 'en' ? ', ' : '，'));
 function put(e, s, own) { if (e._t !== s) { e._t = s; e.textContent = own ? s : tr(s); } }        // 一樣的內容不重寫，讀字的軟體才不會一直重念
 function langPick(then) { const l = h('select', { 'aria-label': 'Language', onchange: async () => { store.set('lang', l.value); if (then) await then(l.value); location.replace(location.pathname); } }, h('option', { value: 'en' }, 'English'), h('option', { value: 'zh' }, raw('繁體中文'))); l.value = LANG; return l; }
 const $ = s => document.querySelector(s), NS = 'http://www.w3.org/2000/svg';
@@ -31,7 +31,7 @@ async function api(path, body, opt = {}) {
   if (!r.ok) throw Object.assign(new Error(j.msg || '操作沒有成功'), { unsaved: j.unsaved });
   return j;
 }
-function toast(msg, bad) { const t = h('div', { class: 'toast' + (bad ? ' err' : '') }, msg); $('#toasts').append(t); setTimeout(() => t.remove(), bad ? 7000 : 3500); }
+function toast(msg, bad) { const t = h('div', { class: 'toast' + (bad ? ' err' : '') }, msg); $('#toasts').append(t); while ($('#toasts').children.length > 3) $('#toasts').firstChild.remove(); setTimeout(() => t.remove(), bad ? 7000 : 3500); }
 async function act(op, args = {}, btn) {
   if (btn) btn.disabled = true;
   // 帶上畫面目前看到的那一次列印或校正；開過確認視窗的要在開啟之前就記下來
@@ -56,10 +56,21 @@ const base = n => { n = n || ''; const f = n.replace(/\.(gcode|gco|g)$/i, ''); r
 const MATS = { PLA: { nozzle: 210, bed: 55, fan: 100 }, PETG: { nozzle: 235, bed: 75, fan: 40 }, TPU: { nozzle: 225, bed: 45, fan: 60 } };
 const locked = s => !!(s && (s.off_wait || s.unsure));      // 等插座斷電，或還不知道有沒有列印
 const idleNow = () => !!(!locked(S.st) && S.st && S.st.ready && !S.st.halted && S.st.job === 'idle' && !S.up && !S.st.upload && !S.st.filament && !S.st.bed && !S.st.plr);
-// 從檔案清單或紀錄開始列印；大小要和當時的一樣，印表機才會開始
-async function startFile(f, btn) {
-  let warn = ''; try { const m = await api(`meta?file=${encodeURIComponent(f.file)}&size=${f.size}`); if (!m.fits) warn = `注意：這個檔案的範圍超出 ${area().join(' × ')} mm 的床面，可能是給別台印表機用的。`; const g = m.grams || m.mm * .00298, sp = S.st && S.st.spool; if (sp != null && g > sp) warn += `線材可能不夠：要用約 ${Math.ceil(g)} g，這捲大約只剩 ${Math.round(sp)} g。`; } catch (e) { if (e.quiet) return; }
-  if (await ask('開始列印？', [warn && h('b', {}, warn), warn && h('br'), raw(base(f.name)), h('br'), '會印卡片裡目前的這個檔案，請確認床面已清空。'], '開始列印', 'main') && await act('start', { file: f.file, size: f.size }, btn)) go('job');
+const money = v => (S.st && S.st.cur || S.cur || '$') + v.toFixed(v < 10 ? 2 : v < 100 ? 1 : 0), kind = s => (/^[a-z]*/i.exec(s || '')[0]).toUpperCase();
+const spoolName = s => s.name || s.material || tr('沒有名字的線材');
+const costOf = (g, sec, p) => { const s = S.st || {}, c = (p ? p.paid : 0) + (s.spool ? Math.max(0, g - (p ? p.charged : 0)) * s.spool.price / 1000 : 0) + sec / 3600 * (s.elec || 0); return c > 0 ? c : 0; };      // 估算；0 = 還沒設定價錢。p：正在印的這一次，換捲之前的照當時的價錢算
+function formDlg(title, kids, yes) {
+  return new Promise(res => {
+    const d = $('#dlg'); let ans = false;
+    d.replaceChildren(h('form', { method: 'dialog', onsubmit: () => { ans = true; } }, h('h2', { id: 'dlg-t' }, title), ...kids, h('div', { class: 'row' }, h('button', { class: 'btn', type: 'button', onclick: () => d.close() }, '返回'), h('button', { class: 'btn main' }, yes))));
+    d.onclose = () => res(ans); d.showModal();
+  });
+}
+// 從檔案清單、紀錄或佇列開始列印；大小要和當時的一樣，印表機才會開始
+async function startFile(f, btn, queued) {
+  let cost = '';
+  const warn = []; try { const m = await api(`meta?file=${encodeURIComponent(f.file)}&size=${f.size}`); if (!m.fits) warn.push(`注意：這個檔案的範圍超出 ${area().join(' × ')} mm 的床面，可能是給別台印表機用的。`); const g = m.grams || m.mm * .00298, sp = S.st && S.st.spool, a = kind(m.material), b = kind(sp && sp.material); if (sp && g > sp.left) warn.push(`線材可能不夠：要用約 ${Math.ceil(g)} g，這捲大約只剩 ${Math.round(sp.left)} g。`); if (a && b && a !== b) warn.push(`線材種類不同：檔案是用「${m.material}」切片的，使用中的是「${sp.material}」。`); const c = costOf(g, m.est); if (c) cost = `估計花費 ${money(c)}。`; } catch (e) { if (e.quiet) return; }
+  if (await ask('開始列印？', [...warn.flatMap(w => [h('b', {}, w), h('br')]), raw(base(f.name)), h('br'), cost, cost && h('br'), '會印卡片裡目前的這個檔案，請確認床面已清空。'], queued ? '床面已清空，開始列印' : '開始列印', 'main') && await (queued ? act('queue_start', { id: f.id, file: f.file, size: f.size }, btn) : act('start', { file: f.file, size: f.size }, btn))) go('job');
 }
 const active = () => S.st && (S.st.job === 'printing' || S.st.job === 'paused');
 
@@ -272,9 +283,11 @@ function pageJob() {
   const pause = h('button', { class: 'btn main', onclick: () => act(S.st.job === 'paused' ? 'resume' : 'pause', { job: S.st.job_id }, pause) }), stop = h('button', { class: 'btn stop', onclick: async () => { const job = S.st.job_id; if (await ask('停止整個列印？', '會關掉加熱並結束這次列印，不能從中間繼續。只想放棄其中一個零件的話，請在床面圖上點它。', '停止列印')) act('stop', { job }); } }, '停止整個列印');
   const swap = h('button', { class: 'btn', onclick: async () => { const job = S.st.job_id; if (await ask('現在換線？', '印表機會停車並退出線材，請到印表機旁邊完成後面的步驟。', '開始換線', 'main')) act('fil_change', { job }, swap); } }, '換線');
   const lastP = h('p'), again = h('button', { class: 'btn', onclick: () => startFile(S.st.last, again) }, '再印一次'), last = h('div', { class: 'last', hidden: true }, lastP, again);
+  const nextP = h('p'), nextB = h('button', { class: 'btn main', onclick: () => startFile(S.st.queue.next, nextB, true) }, '清空床面後開始'), next = h('div', { class: 'last', hidden: true }, nextP, nextB);
+  const dueP = h('p'), due = h('div', { class: 'last', hidden: true }, dueP, h('button', { class: 'btn', onclick: () => go('history') }, '去看保養'));
   const acts = h('div', { class: 'acts' }, pause, swap, stop), pick = h('div', { class: 'pick' }), msg = h('div', { class: 'plate-msg' }); dropTarget(msg);
   const cam = c => { const i = h('img', { class: 'cam' + c, alt: '攝影機畫面', src: S.camera }); i.onerror = () => { i.hidden = true; }; return i; };
-  V.main.append(h('div', { class: 'job' }, h('section', { class: 'bench', 'aria-label': '零件' }, P.svg, msg, pick), h('section', { class: 'info' }, say, fname, last, rul, facts, acts, T.el, S.camera && cam('')), h('div', { class: 'job-more' }, T2.el, S.camera && cam(' mob'))));
+  V.main.append(h('div', { class: 'job' }, h('section', { class: 'bench', 'aria-label': '零件' }, P.svg, msg, pick), h('section', { class: 'info' }, say, fname, last, next, due, rul, facts, acts, T.el, S.camera && cam('')), h('div', { class: 'job-more' }, T2.el, S.camera && cam(' mob'))));
   let mk = '', pk = '';
   V.update = () => {
     const s = S.st, on = active(), p = s && s.print, u = S.up || (s && s.upload); const left = on && p && S.meta && S.meta.objects.length ? S.meta.objects.length - p.cancelled.length : -1; put(say, left === 0 ? '所有零件都已停止，可以結束列印了' : sentence());
@@ -282,11 +295,14 @@ function pageJob() {
     put(fname, u ? base(u.name) : p ? base(p.name || '讀取檔名中') + (s.job === 'paused' && !s.filament && !s.std ? (LANG === 'en' ? '. ' : '。') + tr('暫停 45 秒後噴頭會降溫，按「繼續列印」會先重新加熱。') : '') : s && s.ready ? '在 OrcaSlicer 按「列印」，或把 G-code 檔案拖到床面上。' : '', !!(u || p));
     const L = !on && !u && s && s.ready && s.last; last.hidden = !L;
     if (L) { const t = `上次的「${base(L.name) || '未知檔案'}」${L.ok ? `印完了，花了 ${mins(L.secs / 60)}` : `沒有印完：${L.why || '原因不明'}`}`; put(lastP, t); again.hidden = !L.file || !L.size; again.disabled = !idleNow(); }
+    const Q = !on && !u && s && s.ready && s.queue && s.queue.next, D = !on && !u && s && s.ready && s.due; next.hidden = !Q; due.hidden = !D;
+    if (Q) { put(nextP, Q.file ? `下一個：「${base(Q.name)}」${s.queue.n > 1 ? `，後面還有 ${s.queue.n - 1} 個` : ''}` : `佇列的下一個檔案已經換過或刪除：「${base(Q.name)}」。請到「檔案」頁移除。`); nextB.hidden = !Q.file; nextB.disabled = !idleNow(); }
+    if (D) put(dueP, `該保養了：${D.map(k => tr(SVC[k])).join(LANG === 'en' ? ', ' : '、')}`);
     if (u) { const q = u.total ? Math.min(1, u.received / u.total) : 0; R.set(q, `${Math.floor(q * 100)}%`, mb(u.total)); facts.replaceChildren(); }
     else if (on && p) {
       R.set(p.progress, `${(p.progress * 100).toFixed(p.progress < .1 ? 1 : 0)}%`, p.layers ? `共 ${p.layers} 層` : '');
       const f = (a, b) => h('div', {}, h('span', {}, a), h('b', {}, b));
-      facts.replaceChildren(...[p.layers && f('圖層', `${p.layer} / ${p.layers}`), f('已經印了', mins(p.elapsed / 60)), S.meta && S.meta.grams > 0 && f('線材', `${S.meta.grams.toFixed(1)} g`), s.short && h('div', { class: 'bad' }, `這捲大約只剩 ${Math.round(s.spool)} g，可能不夠`)].filter(Boolean));
+      facts.replaceChildren(...[p.layers && f('圖層', `${p.layer} / ${p.layers}`), f('已經印了', mins(p.elapsed / 60)), S.meta && S.meta.grams > 0 && f('線材', `${S.meta.grams.toFixed(1)} g`), S.meta && (c => c > 0 && f('估計花費', money(c)))(costOf(S.meta.grams || S.meta.mm * .00298, S.meta.est, p)), s.short && h('div', { class: 'bad' }, `這捲大約只剩 ${Math.round(s.spool.left)} g，可能不夠`)].filter(Boolean));
       put(pause, s.job === 'paused' ? '繼續列印' : '暫停');
     }
     P.size(); drawParts(P.g);
@@ -311,15 +327,15 @@ async function chooseUpload(f) {
   if (!/\.(gcode|gco|g)$/i.test(f.name)) return toast('只能傳 .gcode、.gco 或 .g 檔案', true);
   if (S.up) return toast('正在傳另一個檔案', true); if (active()) return toast('正在列印，等列印結束後再傳', true);
   const d = $('#dlg'); let mode = -1; const b = (n, m, c) => h('button', { class: 'btn ' + c, onclick: () => { mode = m; d.close(); } }, n);
-  d.replaceChildren(h('h2', { id: 'dlg-t' }, raw(base(f.name))), h('p', {}, `${mb(f.size)}。列印前請確認床面已清空。同名的舊檔案會被取代。`), h('div', { class: 'row' }, b('返回', -1, ''), b('只傳檔', 0, ''), b('傳檔並列印', 1, 'main')));
-  d.onclose = () => { if (mode >= 0) upload(f, mode); }; d.showModal();
+  d.replaceChildren(h('h2', { id: 'dlg-t' }, raw(base(f.name))), h('p', {}, `${mb(f.size)}。列印前請確認床面已清空。同名的舊檔案會被取代。`), h('div', { class: 'row' }, b('返回', -1, ''), b('只傳檔', 0, ''), b('加入佇列', 2, ''), b('傳檔並列印', 1, 'main')));
+  d.onclose = () => { if (mode >= 0) upload(f, mode === 1 ? 1 : 0, mode === 2); }; d.showModal();
 }
-function upload(f, print) {
+function upload(f, print, queue) {
   const x = new XMLHttpRequest(); S.up = { name: f.name, received: 0, total: f.size }; go('job');
   x.open('POST', `/api/upload?name=${encodeURIComponent(f.name)}&print=${print}`); x.setRequestHeader('X-XLB', '1');
   x.upload.onprogress = e => { if (S.up) { S.up.received = e.loaded; refresh(); } };
   const end = (m, bad) => { S.up = null; S.files = null; toast(m, bad); poll(); };
-  x.onload = () => { let j = {}; try { j = JSON.parse(x.responseText); } catch (e) { } if (x.status === 401) { S.up = null; stopPoll(); return gateLogin(); } end(j.msg || '傳檔沒有成功', x.status !== 200); };
+  x.onload = () => { let j = {}; try { j = JSON.parse(x.responseText); } catch (e) { } if (x.status === 401) { S.up = null; stopPoll(); return gateLogin(); } end(j.msg || '傳檔沒有成功', x.status !== 200); if (queue && x.status === 200) act('queue_add', { file: j.file, size: j.size }); };
   x.onerror = () => end('傳輸中斷，沒有開始列印。請再傳一次。', true); x.send(f);
 }
 
@@ -331,8 +347,10 @@ function pageFiles() {
   const list = h('ul', { class: 'list' }), note = h('p', { class: 'dim' }, '讀取 SD 卡…');
   const re = h('button', { class: 'btn', onclick: () => load(true) }, '重新讀取'), up = h('button', { class: 'btn main', onclick: filePick }, '選擇檔案');
   const ln = h('p'), lb = h('button', { class: 'btn', onclick: async () => { if (await act('clean_left', { file: S.st.left }, lb)) load(true); } }, '刪除'), left = h('div', { hidden: true }, ln, h('div', { class: 'row' }, lb));
+  const ql = h('ol', { class: 'list plain queue' }), qs = h('section', { hidden: true }, h('h3', {}, '佇列'), h('p', { class: 'dim' }, '不會自己開始。每次印完，清空床面後再到「列印」頁按開始。'), ql); let qr = -1; const qb = [];
+  const loadQ = async () => { const rev = S.st && S.st.queue ? S.st.queue.rev : -1; qr = rev; let q; try { q = await api('queue'); } catch (e) { qr = -1; return; } qs.hidden = !q.length; qb.length = 0; ql.replaceChildren(...q.map((x, i) => { const st = h('button', { class: 'btn', onclick: () => startFile(x, st, true) }, '開始'); if (x.file) qb.push(st); return h('li', {}, h('div', {}, h('div', { class: 'n' }, raw(`${i + 1}. ${base(x.name)}`)), !x.file && h('div', { class: 'bad small' }, '檔案已經換過或刪除，請移除後重新加入')), h('div', { class: 'row' }, h('button', { class: 'btn text', onclick: e => act('queue_del', { id: x.id }, e.currentTarget) }, '移除'), i > 0 && h('button', { class: 'btn', onclick: e => act('queue_up', { id: x.id }, e.currentTarget) }, '往前'), x.file && st)); })); };
   const drop = h('div', { class: 'drop' }, up, h('span', { class: 'dim' }, '或把 G-code 檔案拖到這裡')); dropTarget(drop);
-  V.main.append(h('div', { class: 'page' }, h('div', { class: 'row', style: 'justify-content:space-between' }, h('h2', {}, 'SD 卡裡的檔案'), re), drop, left, note, tools, none, list));
+  V.main.append(h('div', { class: 'page' }, h('div', { class: 'row', style: 'justify-content:space-between' }, h('h2', {}, 'SD 卡裡的檔案'), re), drop, left, qs, note, tools, none, list));
   async function load(force) {
     re.disabled = true;
     try { const r = await api('files' + (force ? '?refresh=1' : '')); S.files = r.files; draw(); put(note, r.note ? `${r.note}。${r.files.length ? '下面是上次讀到的清單。' : ''}` : r.files.length ? '' : 'SD 卡裡沒有 G-code 檔案。'); note.hidden = !note._t; }
@@ -345,12 +363,12 @@ function pageFiles() {
     if (by === 'name') fs.sort((a, b) => a.name.localeCompare(b.name, LANG === 'en' ? 'en' : 'zh-Hant', { numeric: true })); else if (by === 'est') fs.sort((a, b) => (a.est || 1e9) - (b.est || 1e9)); else if (by === 'size') fs.sort((a, b) => b.size - a.size);
     none.hidden = !!fs.length || !S.files.length;
     list.replaceChildren(...fs.map(f => {
-      const go1 = h('button', { class: 'btn', onclick: () => startFile(f, go1) }, '列印'), del = h('button', { class: 'btn text', onclick: async () => { if (await ask('刪除這個檔案？', `${f.name} 會從 SD 卡刪除，不能復原。`, '刪除') && await act('delete', { file: f.file }, del)) load(false); } }, '刪除'); btns.push(go1, del);
-      return h('li', {}, f.meta ? h('img', { class: 'thumb', alt: '', loading: 'lazy', src: `/api/thumb?file=${encodeURIComponent(f.file)}&size=${f.size}`, onerror: e => { e.target.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACw='; } }) : h('span', { class: 'thumb' }),
-        h('div', {}, h('div', { class: 'n' }, raw(base(f.name))), h('div', { class: 'dim small num' }, join(f.est && mins(f.est / 60), f.objects > 1 && `${f.objects} 個零件`, mb(f.size)))), h('div', { class: 'row' }, del, go1));
+      const go1 = h('button', { class: 'btn', onclick: () => startFile(f, go1) }, '列印'), del = h('button', { class: 'btn text', onclick: async () => { if (await ask('刪除這個檔案？', `${f.name} 會從 SD 卡刪除，不能復原。`, '刪除') && await act('delete', { file: f.file }, del)) load(false); } }, '刪除'), add = h('button', { class: 'btn', onclick: () => act('queue_add', { file: f.file, size: f.size }, add) }, '加入佇列'); btns.push(go1, del);
+      return h('li', {}, f.meta ? h('img', { class: 'thumb', alt: '', loading: 'lazy', src: `/api/thumb?file=${encodeURIComponent(f.file)}&size=${f.size}`, onerror: e => e.target.replaceWith(h('span', { class: 'thumb' })) }) : h('span', { class: 'thumb' }),
+        h('div', {}, h('div', { class: 'n' }, raw(base(f.name))), h('div', { class: 'dim small num' }, join(f.est && mins(f.est / 60), f.objects > 1 && `${f.objects} 個零件`, mb(f.size)))), h('div', { class: 'row' }, del, add, go1));
     })); V.update();
   }
-  V.update = () => { const idle = S.st && S.st.ready && !S.st.halted && S.st.job === 'idle' && !S.up && !S.st.upload; btns.forEach(b => b.disabled = !idle); up.disabled = lb.disabled = !idle; const l = S.st && S.st.left; left.hidden = !l; if (l) put(lb, l === '?' ? '清除紀錄' : '刪除'); if (l) put(ln, l === '?' ? '板子讀不到「沒傳完的檔案」紀錄，或是紀錄太多了。不知道哪個檔案不完整，所以先不能列印或傳檔。清除紀錄後，請把最近傳的檔案重新上傳再印。' : `SD 卡裡有一個不能印的檔案：${l}（沒傳完，或是用過的校正測試件）。請不要從印表機螢幕選它。`); };
+  V.update = () => { const idle = S.st && S.st.ready && !S.st.halted && S.st.job === 'idle' && !S.up && !S.st.upload; btns.forEach(b => b.disabled = !idle); const Q = S.st && S.st.queue; if (Q && Q.rev !== qr) loadQ(); const can = idleNow(); qb.forEach(b => { b.disabled = !can; }); up.disabled = lb.disabled = !idle; const l = S.st && S.st.left; left.hidden = !l; if (l) put(lb, l === '?' ? '清除紀錄' : '刪除'); if (l) put(ln, l === '?' ? '板子讀不到「沒傳完的檔案」紀錄，或是紀錄太多了。不知道哪個檔案不完整，所以先不能列印或傳檔。清除紀錄後，請把最近傳的檔案重新上傳再印。' : `SD 卡裡有一個不能印的檔案：${l}（沒傳完，或是用過的校正測試件）。請不要從印表機螢幕選它。`); };
   load(false);
 }
 
@@ -473,17 +491,43 @@ function wizard() {
 }
 
 // ---------------------------------------------------------------- 紀錄頁
+const SVC = { oil: '光軸上油', belt: '檢查皮帶', nozzle: '檢查或更換噴嘴' };
+// 線材圖示：線的厚度代表還剩多少（以 1 公斤為滿）
+function reel(s) {
+  const r = 6 + 11 * Math.sqrt(Math.min(1, s.left / 1000));
+  return h('s:svg', { class: 'reel', viewBox: '0 0 40 40', 'aria-hidden': 'true' }, h('s:circle', { class: 'rim', cx: 20, cy: 20, r: 18.5 }), h('s:circle', { cx: 20, cy: 20, r, fill: s.color || 'var(--dim)' }), h('s:circle', { class: 'hub', cx: 20, cy: 20, r: 6 }));
+}
+async function editSpool(s) {
+  const I = (l, id, a) => { const i = h('input', { id, autocomplete: 'off', ...a }); return [i, h('div', {}, h('label', { for: id }, l), i)]; };
+  const [nm, ne] = I('名稱', 'sn', { value: s ? s.name : '', maxlength: 20, placeholder: '例如：白色 PLA' }), [mt, me] = I('材料', 'sm', { value: s ? s.material : 'PLA', maxlength: 16, list: 'mats' }), [lf, le] = I('線材淨重（g）', 'sg', { type: 'number', min: 0, max: 20000, step: 'any', required: true, value: s ? Math.round(s.left) : 1000, inputmode: 'decimal' });
+  const [pr, pe] = I('每公斤價格', 'sp', { type: 'number', min: 0, step: 'any', value: s ? s.price : 0, inputmode: 'decimal' }), [co, ce] = I('顏色', 'sc', { type: 'color', value: s && s.color || '#d9d9d9' }), was = lf.value;
+  if (!await formDlg(s ? '修改線材' : '新增線材', [ne, h('div', { class: 'cols two' }, me, ce, le, pe), h('datalist', { id: 'mats' }, ['PLA', 'PETG', 'TPU', 'ABS', 'ASA'].map(m => h('option', { value: m }))), h('p', { class: 'hint' }, '淨重是扣掉空線盤的重量。價格填 0 就不算線材的花費。')], '儲存')) return false;
+  return act('spool_save', { ...(s && { id: s.id }), name: nm.value, material: mt.value, color: co.value, price: +pr.value || 0, ...((!s || lf.value !== was) && { left: +lf.value }), ...(!s && { use: true }) });      // 重量沒改就不送，免得蓋掉剛扣的用量
+}
 async function pageHistory() {
-  const list = h('ul', { class: 'list plain' }), sum = h('p', { class: 'dim' }, '讀取中…'), total = h('p'), svc = h('p'), bs = []; let busy = false;
-  const done = h('button', { class: 'btn', onclick: async () => { if (await ask('已經保養好了？', '保養計時會從 0 重新開始，列印紀錄和累計時間不受影響。', '已保養', 'main') && await act('serviced', {}, done)) stats(); } }, '已保養，重新計時');
-  const stats = async () => { const t = await api('stats'); put(total, t.jobs ? `這塊板子累計印了 ${mins(t.secs / 60)}，${t.jobs} 次${t.grams >= 1 ? `，用掉約 ${Math.round(t.grams)} g 線材` : ''}。` : '還沒有累計資料。'); const H = Math.floor(t.svc_secs / 3600); put(svc, `${t.svc_at ? '上次保養' : '開始使用'}到現在印了 ${H} 小時。${H >= 100 ? '該檢查皮帶鬆緊、替光軸上油、清潔噴頭了。' : '大約每 100 小時檢查一次皮帶、光軸和噴頭。'}`); svc.className = H >= 100 ? 'bad' : 'dim'; put(left, t.spool < 0 ? '換上一捲線材時記下重量，之後會自動扣掉用量，不夠印時會提醒你。' : `這捲大約還剩 ${Math.round(t.spool)} g。換一捲或秤過重量時再記一次。`); sx.hidden = t.spool < 0; };
-  const left = h('p'), gi = h('input', { id: 'sg', type: 'number', min: 1, max: 20000, value: 1000, inputmode: 'numeric' }), setg = async (g, b) => { if (await act('spool', { grams: g }, b)) stats(); }, sb = h('button', { class: 'btn', onclick: () => gi.value !== '' && setg(+gi.value, sb) }, '記下重量'), sx = h('button', { class: 'btn text', onclick: () => setg(-1, sx) }, '不再記錄');
+  const list = h('ul', { class: 'list plain' }), sum = h('p', { class: 'dim' }, '讀取中…'), total = h('p'), svc = h('ul', { class: 'list plain' }), sl = h('ul', { class: 'list' }), left = h('p', { class: 'dim' }), bs = []; let busy = false;
+  const stats = async () => {
+    const t = await api('stats'); S.cur = t.cur; put(total, t.jobs ? `這塊板子累計印了 ${mins(t.secs / 60)}，${t.jobs} 次${t.grams >= 1 ? `，用掉約 ${Math.round(t.grams)} g 線材` : ''}${t.cost > 0 ? `，花費約 ${money(t.cost)}` : ''}。` : '還沒有累計資料。');
+    svc.replaceChildren(...Object.keys(SVC).map((k, i) => {
+      const [secs, at] = t.svc[i], E = t.every[i], H = Math.floor(secs / 3600), over = E > 0 && secs >= E * 3600;
+      const b = h('button', { class: 'btn', onclick: async () => { if (await ask(`${SVC[k]}做好了？`, '這一項會從 0 重新計時，列印紀錄和其他項目不受影響。', '已完成', 'main') && await act('serviced', { item: k }, b)) stats(); } }, '已完成');
+      return h('li', {}, h('div', {}, h('div', { class: 'n' }, SVC[k]), h('div', { class: 'small ' + (over ? 'bad' : 'dim') }, join(E ? `${H} / ${E} 小時` : `${H} 小時，不提醒`, over && '該做了', at > 0 && `上次 ${new Date(at * 1000).toLocaleDateString(LANG === 'en' ? 'en-GB' : 'zh-TW')}`))), h('div', { class: 'row' }, b));
+    }));
+  };
+  const spools = async () => {
+    const t = await api('spools'); put(left, t.list.length ? t.use ? '用量會自動從使用中的那一捲扣掉。換線時請在這裡改選。' : '還沒選使用中的線材，用量不會扣。' : '記下每一捲的重量，用量會自動扣掉，不夠印時會提醒你。');
+    sl.replaceChildren(...t.list.map(s => {
+      const on = s.id === t.use, use = h('button', { class: 'btn', onclick: async () => { if (await act('spool_use', { id: on ? 0 : s.id }, use)) spools(); } }, on ? '停用' : '使用'), del = h('button', { class: 'btn text', onclick: async () => { if (await ask('刪除這捲線材？', [raw(spoolName(s)), h('br'), '只會刪除這塊板子上的紀錄。'], '刪除') && await act('spool_del', { id: s.id }, del)) spools(); } }, '刪除');
+      return h('li', { class: on ? 'on' : '' }, reel(s), h('div', {}, h('div', { class: 'n' }, raw(spoolName(s))), h('div', { class: 'dim small num' }, join(on && '使用中', s.name && s.material && raw(s.material), `還剩 ${Math.round(s.left)} g`, s.price > 0 && `每公斤 ${money(s.price)}`))), h('div', { class: 'row' }, del, h('button', { class: 'btn', onclick: async () => { if (await editSpool(s)) spools(); } }, '修改'), use));
+    }));
+  };
+  const add = h('button', { class: 'btn', onclick: async () => { if (await editSpool()) spools(); } }, '新增一捲');
   V.update = () => { const ok = idleNow() && !busy; bs.forEach(b => { b.disabled = !ok; }); };
-  V.main.append(h('div', { class: 'page' }, h('h2', {}, '列印紀錄'), total, svc, h('div', { class: 'row', style: 'margin:12px 0 26px' }, done), h('h3', {}, '線材'), left, h('div', { class: 'row end spool' }, h('div', {}, h('label', { for: 'sg' }, '線材淨重（g）'), gi), sb, sx), h('h3', {}, '最近的列印'), sum, list));
+  V.main.append(h('div', { class: 'page' }, h('h2', {}, '列印紀錄'), total, h('h3', {}, '線材'), left, sl, h('div', { class: 'row spool' }, add), h('h3', {}, '保養'), svc, h('h3', {}, '最近的列印'), sum, list));
   try {
-    await stats();
+    await stats(); await spools();
     const r = await api('history'), ok = r.filter(x => x.ok); put(sum, r.length ? `最近 ${r.length} 次，成功 ${ok.length} 次，共印了 ${mins(r.reduce((a, x) => a + x.secs, 0) / 60)}。` : '還沒有列印紀錄。印完第一件後會出現在這裡。'); sum.style.marginBottom = '18px';
-    list.replaceChildren(...r.map(x => h('li', {}, h('div', {}, h('div', { class: 'n' }, x.name ? raw(base(x.name)) : '未知檔案'), h('div', { class: 'dim small num' }, join(x.at && new Date(x.at * 1000).toLocaleString(LANG === 'en' ? 'en-GB' : 'zh-TW', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }), mins(x.secs / 60), x.ok && x.grams > 0 && x.grams.toFixed(1) + ' g', x.cancelled > 0 && `中途停止 ${x.cancelled} 個零件`))), h('div', { class: 'row' }, h('span', { class: x.ok ? 'good' : 'bad' }, x.ok ? '完成' : x.why || '沒有印完'), x.file && x.size > 0 && (() => { const b = h('button', { class: 'btn', onclick: async () => { busy = true; await startFile(x, b); busy = false; refresh(); } }, '再印一次'); bs.push(b); return b; })())))); refresh();
+    list.replaceChildren(...r.map(x => h('li', {}, h('div', {}, h('div', { class: 'n' }, x.name ? raw(base(x.name)) : '未知檔案'), h('div', { class: 'dim small num' }, join(x.at && new Date(x.at * 1000).toLocaleString(LANG === 'en' ? 'en-GB' : 'zh-TW', { month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }), mins(x.secs / 60), x.ok && x.grams > 0 && x.grams.toFixed(1) + ' g', x.cost > 0 && money(x.cost), x.cancelled > 0 && `中途停止 ${x.cancelled} 個零件`))), h('div', { class: 'row' }, h('span', { class: x.ok ? 'good' : 'bad' }, x.ok ? '完成' : x.why || '沒有印完'), x.file && x.size > 0 && (() => { const b = h('button', { class: 'btn', onclick: async () => { busy = true; await startFile(x, b); busy = false; refresh(); } }, '再印一次'); bs.push(b); return b; })())))); refresh();
   } catch (e) { if (!e.quiet) put(sum, e.message); }
 }
 
@@ -501,6 +545,8 @@ async function pageSettings() {
   const non = h('input', { type: 'checkbox' }); non.checked = s.ntfy_on;
   const ntv = v => { put(nt, v || '儲存後會自動產生'); }, nt = h('div', { class: 'key' }), ns = F('通知伺服器', { name: 'ns', value: s.ntfy_server, inputmode: 'url' }, '一般不用改。自己架 ntfy 的話填自己的網址。'); ntv(s.ntfy_topic);
   const nsave = async (b, body) => { await save(b, body, async () => { ntv((await api('settings')).ntfy_topic); }); };
+  const fo = h('input', { type: 'checkbox' }), po = h('input', { type: 'checkbox' }); fo.checked = s.first_on; po.checked = s.photo_on; const sn = F('拍照用的網址', { name: 'sn', value: s.snap, inputmode: 'url', placeholder: 'http://192.168.1.60/capture' }, '打開後會直接看到一張照片的網址，不是影片。ESP32-CAM 通常是 http://IP/capture。');
+  const so = N('光軸上油（小時）', 'so', s.svc_oil), sb = N('檢查皮帶（小時）', 'sb', s.svc_belt), sz = N('檢查或更換噴嘴（小時）', 'sz', s.svc_nozzle), cu = F('錢的符號', { name: 'cu', value: s.cur, maxlength: 6, placeholder: 'NT$' }), wt = N('平均耗電（W）', 'wt', s.watts, '列印時的平均值，可以用有電量計的智慧插座量。這類小型印表機大約 60 到 150。0 = 不算電費。'), kw = F('每度電價格', { name: 'kw', type: 'number', step: 'any', min: 0, value: s.kwh, inputmode: 'decimal' });
   const oo = h('input', { type: 'checkbox' }); oo.checked = s.off_on; const ou = F('關閉插座的網址', { name: 'ou', value: s.off_url, inputmode: 'url', placeholder: 'http://192.168.1.50/relay/0?turn=off' }, '照你的插座填，把 IP 換成插座的。Shelly：http://IP/relay/0?turn=off。Tasmota：http://IP/cm?cmnd=Power%20Off。Home Assistant：自動化的 webhook 網址。');
   const sdr = h('p', { role: 'status' }), sdb = btn('測試 SD 卡', async b => { if (!await ask('測試 SD 卡？', '會在印表機的卡片寫入 4 MB 的暫存檔，讀回來核對後刪除。通常不到一分鐘，期間不要拔卡或關機。第一次請用不重要的卡片。', '開始測試', 'main')) return; b.disabled = true; sdr.className = 'dim'; put(sdr, '正在寫入並核對，請稍等…'); try { const r = await api('cmd', { op: 'sdtest' }); sdr.className = 'good'; put(sdr, r.msg + '。'); } catch (e) { if (!e.quiet) { sdr.className = 'bad'; put(sdr, e.message + '。'); } } b.disabled = false; });
   const w = wifiPicker(), wp = F('WiFi 密碼', { name: 'wp', type: 'password' }), wc = F('目前的管理密碼', { name: 'wc', type: 'password' }), pc = F('目前的管理密碼', { name: 'pc', type: 'password', autocomplete: 'current-password' }), pn = F('新密碼', { name: 'pn', type: 'password', autocomplete: 'new-password', minlength: 8 }, '至少 8 個字元。其他裝置會被登出。');
@@ -513,9 +559,11 @@ async function pageSettings() {
     h('h3', {}, '一般'), h('label', { for: 'f-lang' }, '語言'), (() => { const l = langPick(async v => { try { await api('settings', { lang: v }); } catch (e) { } }); l.id = 'f-lang'; return l; })(), h('p', { class: 'hint' }, '手機通知和 Home Assistant 也會用這個語言。'), nm.el, cam.el, end(btn('儲存', b => save(b, { name: nm.i.value, camera: cam.i.value.trim() }, () => { S.name = nm.i.value; S.camera = cam.i.value.trim(); V.brand.textContent = S.name; }), 'main')),
     h('h3', {}, '印表機'), h('p', {}, S.st && S.st.std ? '目前是標準模式：印表機用一般的 Marlin 韌體。可以傳檔、列印、暫停、停止和監控；檔案經序列埠寫進卡片，比較慢。' : S.st && S.st.ready ? '目前是強化模式：印表機用 PrintFerry 強化版韌體，全部功能都可以用。' : '還沒連上印表機。'), h('div', { class: 'cols' }, bx.el, by.el, nm2.el, bm.el, bd.el),
     end(btn('儲存', b => save(b, { bed_x: +bx.i.value, bed_y: +by.i.value, nozzle_max: +nm2.i.value, bed_max: +bm.i.value, baud: +bd.i.value }, poll), 'main')),
-    h('h3', {}, '手機通知'), h('p', {}, '印完、沒印完、線材用完或印表機停機時，手機會收到通知。手機先安裝免費的 ntfy App，按「＋」訂閱下面的主題。'), h('label', { class: 'check' }, non, '傳通知到手機'),
+    h('h3', {}, '手機通知'), h('p', {}, '印完、沒印完、線材用完或印表機停機時，手機會收到通知。手機先安裝免費的 ntfy App，按「＋」訂閱下面的主題。'), h('label', { class: 'check' }, non, '傳通知到手機'), h('label', { class: 'check' }, fo, '第一層印好時也通知'), h('label', { class: 'check' }, po, '第一層印好和全部印完時附上照片'), h('p', { class: 'hint' }, '照片會經過通知伺服器，拍到什麼就傳什麼。用 ntfy.sh 時大約保留 3 小時。'), sn.el,
     h('label', {}, '訂閱主題'), nt, h('p', { class: 'hint' }, '通知會經過 ntfy.sh（或你自己填的伺服器），內容包含檔名。知道主題的人就看得到通知，請不要公開。'), det('通知伺服器', ns.el),
-    h('div', { class: 'row', style: 'margin-top:16px' }, btn('儲存', b => nsave(b, { ntfy_on: non.checked, ntfy_server: ns.i.value.trim() }), 'main'), btn('傳一則測試通知', async b => { b.disabled = true; try { toast((await api('notify/test', {})).msg); } catch (e) { if (!e.quiet) toast(e.message, true); } b.disabled = false; }), btn('換一個主題', async b => { if (await ask('換一個通知主題？', '手機要重新訂閱新的主題，舊的不會再收到通知。', '更換', 'main')) nsave(b, { ntfy_topic: '', ntfy_on: true }).then(() => { non.checked = true; }); }, 'text')),
+    h('div', { class: 'row', style: 'margin-top:16px' }, btn('儲存', b => nsave(b, { ntfy_on: non.checked, ntfy_server: ns.i.value.trim(), first_on: fo.checked, photo_on: po.checked, snap: sn.i.value.trim() }), 'main'), btn('傳一則測試通知', async b => { b.disabled = true; try { toast((await api('notify/test', {})).msg); } catch (e) { if (!e.quiet) toast(e.message, true); } b.disabled = false; }), btn('換一個主題', async b => { if (await ask('換一個通知主題？', '手機要重新訂閱新的主題，舊的不會再收到通知。', '更換', 'main')) nsave(b, { ntfy_topic: '', ntfy_on: true }).then(() => { non.checked = true; }); }, 'text')),
+    h('h3', {}, '保養提醒'), h('p', {}, '照列印的時數提醒。0 = 不提醒。做完後到「紀錄」頁重新計時。'), h('div', { class: 'cols' }, so.el, sb.el, sz.el), end(btn('儲存', b => save(b, { svc_oil: +so.i.value, svc_belt: +sb.i.value, svc_nozzle: +sz.i.value }), 'main')),
+    h('h3', {}, '列印花費'), h('p', {}, '花費 = 線材 + 電費。每捲線材的價格在「紀錄」頁填。'), h('div', { class: 'cols' }, cu.el, wt.el, kw.el), end(btn('儲存', b => save(b, { cur: cu.i.value.trim(), watts: +wt.i.value, kwh: +kw.i.value }), 'main')),
     !(S.st && S.st.std) && [h('h3', {}, 'SD 卡傳檔測試'), h('p', {}, '確認經過 USB 寫進卡片的資料完全正確，並量出實際速度。換卡片或第一次使用時做一次。'), h('div', { class: 'row', style: 'margin:12px 0' }, sdb), sdr],
     ...(S.st && S.st.std ? [h('h3', {}, '印完自動關電源'), h('p', {}, '需要 PrintFerry 強化版韌體。一般的 Marlin 沒辦法確保斷電那一刻沒有人剛好開始列印，所以這裡不提供。')] : [h('h3', {}, '印完自動關電源'), h('p', {}, '印表機插在智慧插座上時，印完、噴頭降到 50° 以下，再過 5 分鐘沒有人操作，就會關掉插座。停止或印壞時不會關。斷電前印表機會先停機；萬一插座沒斷電，要重開印表機才能再用。'), h('label', { class: 'check' }, oo, '印完自動關掉插座'), ou.el, h('div', { class: 'row', style: 'margin-top:16px' }, btn('儲存', b => save(b, { off_on: oo.checked, off_url: ou.i.value.trim() }), 'main'), btn('現在關掉插座', async b => { if (await ask('現在關掉插座？', '印表機會先停機再斷電，之後要重開才能用。這塊板子如果是由印表機供電，也會一起關掉。', '關掉插座')) act('off_now', {}, b); }))]),
     h('h3', {}, 'Home Assistant'), h('label', { class: 'check' }, on, '把狀態和按鈕送到 Home Assistant'), mh.el, h('div', { class: 'cols' }, mp.el, mu.el, mw.el), end(btn('儲存', b => save(b, { mqtt_on: on.checked, mqtt_host: mh.i.value.trim(), mqtt_port: +mp.i.value, mqtt_user: mu.i.value, mqtt_pass: mw.i.value }), 'main')),
@@ -523,7 +571,7 @@ async function pageSettings() {
     det('換 WiFi', h('label', { for: 'ssid' }, 'WiFi 名稱'), w.ssid, w.list, w.note, wp.el, wc.el, end(btn('切換 WiFi', b => save(b, { ssid: w.ssid.value, wifi_pass: wp.i.value, password: wc.i.value }), 'main'))),
     det('改管理密碼', pc.el, pn.el, end(btn('更改密碼', b => save(b, { password: pc.i.value, new_password: pn.i.value }, () => { pc.i.value = pn.i.value = ''; }), 'main'))),
     h('h3', {}, '這塊板子'), h('p', { class: 'dim' }, `PrintFerry ${s.sys.version}，已開機 ${mins(s.sys.uptime / 60)}。印表機韌體：${(S.st && S.st.firmware) || '還沒讀到'}。`), bar,
-    h('div', { class: 'row', style: 'margin-top:14px' }, upd, btn('重新啟動', async () => { if (await ask('重新啟動 PrintFerry？', '只會重開這塊 WiFi 板子，不影響正在進行的列印。', '重新啟動', 'main')) try { toast((await api('restart', {})).msg); } catch (e) { if (!e.unsaved) return toast(e.message, true); if (await ask('還有紀錄沒存好', '板子的內部儲存寫不進去。現在重新啟動，最近的列印紀錄、保養和線材用量會遺失。', '還是要重新啟動')) try { toast((await api('restart?force=1', {})).msg); } catch (x) { toast(x.message, true); } } }), btn('登出', async () => { try { await api('logout', {}); } catch (e) { } stopPoll(); gateLogin(); }, 'text'))].flat().filter(Boolean));
+    h('div', { class: 'row', style: 'margin-top:14px' }, upd, btn('重新啟動', async () => { if (await ask('重新啟動 PrintFerry？', '只會重開這塊 WiFi 板子，不影響正在進行的列印。', '重新啟動', 'main')) try { toast((await api('restart', {})).msg); } catch (e) { if (!e.unsaved) return toast(e.message, true); if (await ask('還有紀錄沒存好', '板子的內部儲存寫不進去。現在重新啟動，最近的列印紀錄、佇列、保養和線材用量會遺失。', '還是要重新啟動')) try { toast((await api('restart?force=1', {})).msg); } catch (x) { toast(x.message, true); } } }), btn('登出', async () => { try { await api('logout', {}); } catch (e) { } stopPoll(); gateLogin(); }, 'text'))].flat().filter(Boolean));
   page.querySelectorAll('details')[0].addEventListener('toggle', w.scan, { once: true });
 }
 

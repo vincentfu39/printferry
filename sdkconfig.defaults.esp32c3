@@ -1,0 +1,2 @@
+# 空間最緊的晶片：改成省空間的編譯方式，留位置給以後的更新
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y

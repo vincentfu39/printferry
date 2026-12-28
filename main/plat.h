@@ -15,6 +15,7 @@ struct EspPlatform : Platform {
   bool link_settled() override { return !link_dirty && !link_busy && link_same(); }
   void restart() override;
   Push push(const std::string &url, const std::string &json, std::string &err) override;
+  bool photo(const std::string &camera, const std::string &url, std::string &err) override;
   bool reach(const std::string &url, std::string &err) override;
   Push fetch(const std::string &url, std::string &err) override;
   bool ota_begin(std::string &err) override;

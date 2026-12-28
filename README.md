@@ -61,7 +61,8 @@ PrintFerry detects the printer's firmware by itself. There is nothing to configu
 | Preheat, move, auto levelling, PID | ✅ | ✅ |
 | Notifications, Home Assistant | ✅ | ✅ |
 | Calibration wizard (input shaping, linear advance) | ✅ if the firmware has them | ✅ |
-| Filament left on the spool | ✅ | ✅ |
+| Filament spools, print queue, cost, maintenance reminders | ✅ | ✅ |
+| Time-lapse (needs a computer or Home Assistant) | ✅ | ✅ |
 | Power off after printing | ❌ can't be done safely | ✅ |
 | Keeps the old file until a replacement is complete | ❌ | ✅ |
 | Guided filament change and runout | Printer's screen | ✅ step by step on the web page |
@@ -258,8 +259,24 @@ Enhanced mode adds guided nozzle height and bed knob levelling:
 - It saves only when everything succeeded. If it fails, you leave, or somebody uses the printer's screen, the old settings stay.
 - After 13 minutes without action it ends by itself without moving the nozzle.
 
-### Filament left on the spool
-When you load a spool, enter its net weight under History → Filament. Usage is subtracted automatically, and you are warned when a print needs more than is left. This uses the slicer's estimate, not a scale.
+### Print queue
+Line up files and print them one after another.
+- Choose Add to queue when you upload a file, or on the Files page.
+- **Nothing starts by itself.** The finished part is still on the bed, so somebody has to clear it. Then press Start once the bed is clear on the Print page.
+- A file leaves the queue once the printer has started printing it. If you replace or delete a queued file, it is marked and has to be added again.
+
+### Filament spools
+Add each spool under History → Filament with its net weight, material, colour and price, and mark the one in use.
+- Usage is subtracted from the spool in use. If you change spools during a print, choose the new one there; what was used so far stays on the old one.
+- While the printer is disconnected, PrintFerry doesn't know how much has been used, so you can't change spools until it is back.
+- You are warned when a print needs more than is left, or when the file was sliced for a different material.
+- Amounts come from the slicer's estimate, not a scale.
+
+### Print cost
+Enter the price of each spool, and the average power and electricity price under Settings → Print cost. PrintFerry then shows an estimate before and during a print and keeps the cost of each print in the history.
+
+### Maintenance reminders
+Reminders to oil the rods, check the belts and check the nozzle, based on hours of printing. Set the intervals under Settings → Maintenance reminders and press Done on the History page after each job. They also arrive as phone notifications if those are on.
 
 ### Power off after printing
 **Enhanced mode only.** Regular Marlin can't guarantee that nobody starts a print on its screen just before the power is cut.
@@ -272,18 +289,46 @@ If the printer is on a smart plug, enter the URL that turns it off under Setting
 - The cooling fans lose power too, which is why it waits for the nozzle. Watch it the first time.
 
 ### Phone notifications
-Get a message when a print finishes or fails, filament runs out or the printer halts. Off by default.
+Get a message when the first layer is done, a print finishes or fails, filament runs out or the printer halts. Off by default.
 1. Install the free [ntfy](https://ntfy.sh) app.
 2. Turn on Settings → Phone notifications and save. This creates a topic name that can't be guessed.
 3. Press + in the app, subscribe to that topic, then press Send a test.
 
 Messages go through ntfy.sh, or your own server, and include file names. Anyone who knows the topic can read them, so keep it private.
 
+**Photos:** PrintFerry can attach a camera picture after the first layer and at the end. Enter the snapshot URL of your camera (it must return a JPEG; on an ESP32-CAM usually `http://IP/capture`) and tick the box. The picture goes through the same server and shows whatever the camera sees. ntfy.sh keeps it for about 3 hours. If the photo fails, you still get the text.
+
 ### Home Assistant
 Install the Mosquitto broker and the MQTT integration in Home Assistant, then enter the address and account under Settings → Home Assistant. Sensors for temperatures and progress, and buttons for pause, resume and stop, appear by themselves.
 
 ### Camera
 Settings → Camera URL accepts the MJPEG or image URL of an ESP32-CAM or network camera. The camera is a separate device; PrintFerry only shows its picture.
+
+### Time-lapse
+The board has no room for hundreds of photos, so another device saves them: a computer that stays on, or Home Assistant. Both take one photo per layer and need a camera URL that returns a single picture. If that device stops, only the photos stop; the print goes on. The print head is not parked for the photo, so it shows up in different places.
+
+**On a computer** (Python 3.8 or later; the video needs ffmpeg):
+```bash
+export PRINTFERRY_KEY=<API key from the Settings page>
+python3 tools/timelapse.py http://printferry.local http://192.168.1.60/capture
+```
+Leave it running. It waits for the next print and makes a video at the end. Photos are deleted only after all of them are in the video. `--every 2` takes a photo every second layer, `--keep` keeps the photos.
+
+**In Home Assistant**, replace the two entity names with yours:
+```yaml
+automation:
+  - alias: PrintFerry time-lapse
+    triggers:
+      - trigger: state
+        entity_id: sensor.printer_layer       # the Layer sensor of PrintFerry
+    conditions: "{{ trigger.to_state.state | int(0) > 0 }}"
+    actions:
+      - action: camera.snapshot
+        target:
+          entity_id: camera.printer
+        data:
+          filename: "/media/timelapse/{{ now().strftime('%Y%m%d-%H%M%S') }}.jpg"   # allow this folder in allowlist_external_dirs
+```
 
 ### Filament change and power-loss resume (enhanced mode)
 - When you press Change filament or the filament runs out, the page guides you step by step. The nozzle cools down after 45 seconds, so press Heat the nozzle before inserting filament.
@@ -317,6 +362,9 @@ Use an unimportant SD card, go in order and **stop at the first step that goes w
 
 15. Calibration wizard: start the test lines, stop halfway and check that the values under Printer settings are the same as before. Then print the whole test.
 16. Power off after printing: check the URL with Turn the plug off now. Then print something small and check that the power only goes off after it has cooled down. (Enhanced mode only.)
+
+17. Photos: with Send a test, check that a photo arrives.
+18. Queue: add two small files. After the first one, make sure nothing starts until you press the button.
 
 ## Troubleshooting
 
@@ -356,6 +404,7 @@ Not recommended. Two hosts sending commands confuse each other.
 | `web/` | Web page without external dependencies; `en.js` is the English dictionary |
 | `sim/` | Simulated printer with regular and enhanced Marlin |
 | `tests/` | Core and web page tests |
+| `tools/` | Time-lapse script for a computer |
 | `firmware/` | Marlin patch for enhanced mode |
 | `third_party/usb_host_msc` | Espressif component 1.3.1, changed only to report failed unmounts |
 
@@ -370,8 +419,6 @@ Slice your own test file with several parts and Exclude objects turned on.
 
 ### Ideas for later
 - [ ] Hardware tests and results for different mainboards
-- [ ] Print queue
-- [ ] Camera time-lapse
 
 ## Licence
 
