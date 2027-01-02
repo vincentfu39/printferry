@@ -16,6 +16,7 @@ public:
   SimMarlin(std::string dir, double bytes_per_ms) : rate_(bytes_per_ms), dir_(std::move(dir)) {}
   std::function<void(const std::string &)> out;     // 輸出一段文字
   void input(const char *d, size_t n);
+  void other(const char *d, size_t n) { bool f; { std::lock_guard<std::mutex> l(m_); f = framed_; framed_ = false; } input(d, n); std::lock_guard<std::mutex> l(m_); framed_ = f; }      // 另一台主機，用自己的序列埠
   void step(unsigned ms);
   bool released() { std::lock_guard<std::mutex> l(m_); return !mounted_; }
   std::string sfn_of(const std::string &name);
@@ -23,7 +24,7 @@ public:
   std::map<int, long> extruded;                    // 每個零件實際擠出的行數
   std::atomic<uint32_t> canceled{0}; std::atomic<double> rate_;
   std::atomic<bool> mute{false};
-  bool killed = false, sdprinting = false, open_ = false;
+  std::atomic<bool> killed{false}; bool sdprinting = false, open_ = false;
   int m22_while_open = 0, starts = 0;
   void reset_board();
   void panel_pause() { std::lock_guard<std::mutex> l(m_); park(); }
@@ -32,8 +33,12 @@ public:
   void panel_ok() { std::lock_guard<std::mutex> l(m_); answer(1); }          // 在印表機螢幕上按確認
   void set_plr(bool v) { std::lock_guard<std::mutex> l(m_); plr_data_ = v; }
   std::string folder;                              // 例如 "SUB/"：假裝目前的檔案在資料夾裡
+  std::atomic<bool> no_sd_auto{false}, no_busy{false}; std::atomic<unsigned> home_ms{3000};      // 沒有編進自動回報進度（M27 S 就只是回答一次）、不會說自己在忙、歸零要多久
+  std::atomic<unsigned> slow_abort{0};             // 一般 Marlin：正在加熱，這麼久之後才輪到停止。這段時間不處理指令，也不往前印
+  std::atomic<bool> v2{false};                                 // 0.5.0 的強化版韌體：沒有 M7991
   std::atomic<bool> old_fw{false};                             // 沒有 M7995–M7999 的舊韌體
   std::atomic<bool> std_park{false}, ep{true}, quiet_pause{false};     // 一般 Marlin：暫停會不會停車等人、有沒有緊急解析器、暫停時 M27 說沒在列印
+  std::atomic<bool> paren{false};                  // 編譯時打開了 PAREN_COMMENTS
   std::atomic<int> noise{0}, garble{0}, lose_ok{0}, cut_size{0};    // 接下來幾行收到時壞掉、回答沒送到、存檔少寫
   std::atomic<bool> no_area{false}, m27c{true}; double origin = 0;      // M115 不說床面大小、認不認得 M27 C、座標原點
   std::atomic<bool> bad_temp{false}, no_kill{false}, no_off{false}, panel_race{false}, serial_job{false};      // 溫度回報的數字壞掉、沒有真的停機、韌體沒有 M7992、另一台主機正在經序列埠列印、停機指令輪到之前剛好有人從螢幕開始列印
@@ -42,6 +47,7 @@ public:
   std::atomic<int> refuse_m21h{0};                 // 接下來幾次還卡會失敗
   double bed_at = 0.30, gap = 1.20;                // 床面的實際 Z；感測器觸發時噴頭離床面多高（正確偏移 = -gap）
   std::atomic<bool> g29_fail{false}, probe_fail{false};
+  bool is_open() { std::lock_guard<std::mutex> l(m_); return open_; }
   bool panel_start(const std::string &name) { std::lock_guard<std::mutex> l(m_); if (killed || job_active() || owner_ == 2) return false; cal_end(); return load(name) && (start(), true); }      // 螢幕開始列印會送 M23，校正因此先結束
   void panel_move(double dz) { std::lock_guard<std::mutex> l(m_); cal_end(); set_["Z"] += dz; }          // 螢幕上的「移動軸」不經過 G-code，韌體在移動前就結束校正
   void panel_cmd(const std::string &s) { std::lock_guard<std::mutex> l(m_); if (killed) return; check_command(s); wrap_ = 0; exec(s); }
@@ -86,7 +92,7 @@ private:
   void check_command(const std::string &c);
   void calibrate(const std::string &a);
   double plr_lev_ = 1; unsigned last_plr_ = 0;
-  void end_recovery() { recover_ = false; set_["lev"] = plr_lev_; say(xlb::fmtf("XLB plr=end job=%u", (unsigned)job_)); }
+  void end_recovery() { recover_ = false; set_["lev"] = plr_lev_; say(xlb::fmtf("XLB plr=end job=%u%s", (unsigned)job_, v2 ? "" : " v=3")); }
   bool job_active() const { return sdprinting || recover_ || (parked_ && parked_ < 10) || (parked_ >= 10 && parked_ < 20 && job_change_); }
   const char *busy_reason(bool in_cal = false) const { return recover_ ? "recovering" : job_active() ? "job" : plr_data_ ? "plr" : cal_.on && !in_cal ? "cal" : nullptr; }
   bool load(const std::string &name);
@@ -104,12 +110,17 @@ private:
   void answer(int s) { if (parked_ == 2) resume_ = true; else if (parked_ == 11) { parked_ = 14; park_t_ = t_; } else if (parked_ == 12) { parked_ = 13; park_t_ = t_; } else if (parked_ == 15 && s >= 0) { if (s && ran_out_) { runout_en_ = false; ran_out_ = false; disabled_by_answer++; } parked_ = s ? 16 : 14; park_t_ = t_; } }
   bool job_change_ = false, ran_out_ = false, runout_en_ = true, plr_data_ = false, heat_asked_ = false; int pid_c_ = 0, pid_n_ = 0;
   std::map<std::string, double> set_{{"z", 0}, {"k", 0.05}, {"fx", 40}, {"dx", .15}, {"fy", 40}, {"dy", .15}, {"plr", 0}, {"lev", 1}, {"Z", 0}, {"L", 0}, {"timeout", 120}, {"X", 0}, {"Y", 0}, {"ax", 1000}, {"ay", 1000}, {"ap", 1000}, {"at", 1000}}, eeprom_ = set_;
-  int parked_ = 0; unsigned park_t_ = 0; bool own_ok_ = false, resume_ = false;   // 1 移動中 2 等確認 3 回溫中
+  bool framed_ = false;      // 收過 \x18：之後每一行都要有正確的 CRC（強化版第 3 版）
+public: std::function<void(int)> on_act; private:
+  unsigned stall_ = 0; int ep_ = 0; void parse(char c);      // 一般 Marlin 的緊急解析器：一個字一個字看，不管行號和檢查碼
+  void act(int code);
+  bool pend_abort_ = false; int parked_ = 0; unsigned park_t_ = 0; bool own_ok_ = false, resume_ = false;   // 1 移動中 2 等確認 3 回溫中
   std::string temps();
   std::mutex m_;
   std::string dir_, buf_, file_, sfn_, data_, curline_;
   double acc_ = 0;
   bool saving_ = false, std_paused_ = false; uint32_t last_n_ = 0; int noise_n_ = 0; std::string save_name_, save_data_;
+  void object(const char *a);
   bool serial_line(std::string &l);              // 一般 Marlin 的行號、檢查碼與寫檔；回傳 false：這行已經處理完
   std::vector<std::string> q_;
   bool mounted_ = true, done_ = false;

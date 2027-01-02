@@ -1,8 +1,98 @@
 diff --git a/Marlin/src/HAL/STM32/eeprom/eeprom_flash.cpp b/Marlin/src/HAL/STM32/eeprom/eeprom_flash.cpp
-index 4489515..a210073 100644
+index 4489515..0a0b8d0 100644
 --- a/Marlin/src/HAL/STM32/eeprom/eeprom_flash.cpp
 +++ b/Marlin/src/HAL/STM32/eeprom/eeprom_flash.cpp
-@@ -236,6 +236,9 @@ bool PersistentStore::access_finish() {
+@@ -85,8 +85,20 @@
+   #define EMPTY_UINT32            ((uint32_t)-1)
+   #define EMPTY_UINT8             ((uint8_t)-1)
+ 
++  // The settings version (at EEPROM_OFFSET in settings.cpp) is programmed last, so a slot without it
++  // is known to be unfinished (e.g., power was lost during a save) and the previous slot is still used.
++  #define SLOT_VERSION_OFFSET     uint32_t(REAL_EEPROM_ADDR(100))
++  #define SLOT_COMMIT_OFFSET      (SLOT_VERSION_OFFSET & ~uint32_t(FLASHWORD_SIZE - 1))
++
+   static uint8_t ram_eeprom[MARLIN_EEPROM_SIZE] __attribute__((aligned(4))) = {0};
+-  static int current_slot = -1;
++  // A complete version is "V" and two digits, terminated. Anything else, like "ERR" or a word that
++  // lost power halfway, doesn't count.
++  static bool slot_finished(const int slot) {
++    const uint8_t * const v = (const uint8_t*)(SLOT_ADDRESS(slot) + SLOT_VERSION_OFFSET);
++    return v[0] == 'V' && WITHIN(v[1], '0', '9') && WITHIN(v[2], '0', '9') && v[3] == 0;
++  }
++
++  static int current_slot = -1; // The lowest slot with any data. The next save goes to the one below.
+ 
+   static_assert(0 == MARLIN_EEPROM_SIZE % FLASHWORD_SIZE, "MARLIN_EEPROM_SIZE must be a multiple of the FLASHWORD size"); // Ensure copying as uint32_t is safe
+   static_assert(0 == FLASH_UNIT_SIZE % MARLIN_EEPROM_SIZE, "MARLIN_EEPROM_SIZE must divide evenly into your FLASH_UNIT_SIZE");
+@@ -114,15 +126,16 @@ bool PersistentStore::access_start() {
+       // loaded and called write_data and never called access_finish.
+       // Lets go looking for the slot that holds our configuration.
+       if (eeprom_data_written) DEBUG_ECHOLN("Dangling EEPROM write_data");
+-      uint32_t address = FLASH_ADDRESS_START;
+-      while (address <= FLASH_ADDRESS_END) {
+-        uint32_t address_value = (*(__IO uint32_t*)address);
+-        if (address_value != EMPTY_UINT32) {
+-          current_slot = (address - (FLASH_ADDRESS_START)) / (MARLIN_EEPROM_SIZE);
+-          break;
++      current_slot = -1;
++      int load_slot = -1;
++      for (int slot = 0; slot < int(EEPROM_SLOTS) && load_slot == -1; slot++) {
++        if (current_slot == -1) {
++          for (uint32_t offset = 0; offset < MARLIN_EEPROM_SIZE; offset += sizeof(uint32_t))
++            if (*(__IO uint32_t*)(SLOT_ADDRESS(slot) + offset) != EMPTY_UINT32) { current_slot = slot; break; }
+         }
+-        address += sizeof(uint32_t);
++        if (current_slot != -1 && slot_finished(slot)) load_slot = slot;
+       }
++      if (load_slot == -1) load_slot = current_slot; // Nothing finished. Let the settings loader reject it.
+       if (current_slot == -1) {
+         // We didn't find anything, so we'll just initialize to empty
+         for (int i = 0; i < long(MARLIN_EEPROM_SIZE); i++) ram_eeprom[i] = EMPTY_UINT8;
+@@ -130,9 +143,10 @@ bool PersistentStore::access_start() {
+       }
+       else {
+         // load current settings
+-        uint8_t *eeprom_data = (uint8_t *)SLOT_ADDRESS(current_slot);
++        uint8_t *eeprom_data = (uint8_t *)SLOT_ADDRESS(load_slot);
+         for (int i = 0; i < long(MARLIN_EEPROM_SIZE); i++) ram_eeprom[i] = eeprom_data[i];
+-        DEBUG_ECHOLN("EEPROM loaded from slot ", current_slot, ".");
++        if (load_slot != current_slot) DEBUG_ECHOLN("EEPROM slot ", current_slot, " is unfinished.");
++        DEBUG_ECHOLN("EEPROM loaded from slot ", load_slot, ".");
+       }
+       eeprom_data_written = false;
+     }
+@@ -204,13 +218,12 @@ bool PersistentStore::access_finish() {
+         flash_unlocked = true;
+       }
+ 
+-      uint32_t offset = 0,
+-               address = SLOT_ADDRESS(current_slot),
+-               address_end = address + MARLIN_EEPROM_SIZE;
+-
+       bool success = true;
+ 
+-      while (address < address_end) {
++      // Start right after the commit word and wrap around, so the commit word comes last
++      for (uint32_t n = FLASHWORD_SIZE; n <= MARLIN_EEPROM_SIZE; n += FLASHWORD_SIZE) {
++        const uint32_t offset = (SLOT_COMMIT_OFFSET + n) % (MARLIN_EEPROM_SIZE),
++                       address = SLOT_ADDRESS(current_slot) + offset;
+         #ifdef STM32H7xx
+           status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_FLASHWORD, address, uint32_t(ram_eeprom + offset));
+         #else
+@@ -218,11 +231,7 @@ bool PersistentStore::access_finish() {
+           //status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, address, data);
+           status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, address, *(uint32_t*)(ram_eeprom + offset)); // IRON, OPTIMIZED
+         #endif
+-        if (status == HAL_OK) {
+-          address += FLASHWORD_SIZE;
+-          offset += FLASHWORD_SIZE;
+-        }
+-        else {
++        if (status != HAL_OK) {
+           DEBUG_ECHOLN("HAL_FLASH_Program=", status);
+           DEBUG_ECHOLN("GetError=", HAL_FLASH_GetError());
+           DEBUG_ECHOLN("address=", address);
+@@ -236,6 +245,9 @@ bool PersistentStore::access_finish() {
          flash_unlocked = false;
        }
  
@@ -152,26 +242,75 @@ index 6a5c2bb..31c549e 100644
    accum += distance; // Count up babysteps for the UI
    steps[BS_AXIS_IND(axis)] += distance;
 diff --git a/Marlin/src/feature/e_parser.cpp b/Marlin/src/feature/e_parser.cpp
-index 07463a2..ce2fa72 100644
+index 07463a2..6807042 100644
 --- a/Marlin/src/feature/e_parser.cpp
 +++ b/Marlin/src/feature/e_parser.cpp
-@@ -41,9 +41,15 @@ bool EmergencyParser::killed_by_M112, // = false
+@@ -41,9 +41,17 @@ bool EmergencyParser::killed_by_M112, // = false
       #endif
       EmergencyParser::enabled;
  
 +#if ALL(HAS_MEDIA, XLB_LINK)
 +  #include "xlb_link.h"
-+  uint32_t EmergencyParser::M524_job, EmergencyParser::M108_run; // = 0
++  #include "xlb_frame.h"
 +#endif
 +
  #if ENABLED(HOST_PROMPT_SUPPORT)
    #include "host_actions.h"
-   uint8_t EmergencyParser::M876_reason; // = 0
-+  int16_t EmergencyParser::M876_prompt = -1;
+-  uint8_t EmergencyParser::M876_reason; // = 0
++  #if DISABLED(XLB_LINK)
++    uint8_t EmergencyParser::M876_reason; // = 0
++    int16_t EmergencyParser::M876_prompt = -1;
++  #endif
    volatile uint8_t EmergencyParser::M876_handled; // = 0
  #endif
  
-@@ -67,6 +73,10 @@ void EmergencyParser::update(EmergencyParser::State &state, const uint8_t c) {
+@@ -62,11 +70,56 @@ EmergencyParser emergency_parser;
+   bool realtime_ramping_pause_flag = false;
+ #endif
+ 
++#if ENABLED(XLB_LINK)
++
++  // Lines from the XLB board only count when they arrived complete. See xlb_frame.h.
++  // The numbers read so far are kept for each port too, so that two hosts can't complete each other's commands.
++  void EmergencyParser::update(EmergencyParser::State &state, const uint8_t c) {
++    static struct { State *port; XLBFrame frame; Numbers num; } ports[4];
++    XLBFrame *f = nullptr;
++    Numbers *n = nullptr;
++    for (auto &p : ports) {
++      if (!p.port) {
++        // Another port may interrupt this one
++        CRITICAL_SECTION_START();
++        if (!p.port) p.port = &state;
++        CRITICAL_SECTION_END();
++      }
++      if (p.port == &state) { f = &p.frame; n = &p.num; break; }
++    }
++    if (!f) { static Numbers other; return parse(state, c, other); }
++
++    const uint32_t ms = millis(), gap = ms - f->last_ms;
++    if (f->expired(ms)) state = EP_IGNORE;
++    // The board sends a line in one go. A pause inside it means that the cable was loose.
++    if (f->on && f->mid && gap > 500) f->broken = true;
++    switch (f->feed(c)) {
++      case XLBFrame::PASS: case XLBFrame::GOOD: parse(state, c, *n); break;
++      case XLBFrame::BAD: state = EP_RESET; break;
++      default: break;
++    }
++  }
++
++  #define M524_job num.job
++  #define M108_run num.run
++  #if ENABLED(HOST_PROMPT_SUPPORT)
++    #define M876_prompt num.prompt
++    #define M876_reason num.reason
++  #endif
++
++void EmergencyParser::parse(EmergencyParser::State &state, const uint8_t c, EmergencyParser::Numbers &num) {
++#else
+ void EmergencyParser::update(EmergencyParser::State &state, const uint8_t c) {
++#endif
++
+   auto uppercase = [](char c) {
      return TERN0(GCODE_CASE_INSENSITIVE, WITHIN(c, 'a', 'z')) ? c + 'A' - 'a' : c;
    };
  
@@ -182,7 +321,17 @@ index 07463a2..ce2fa72 100644
    switch (state) {
      case EP_RESET:
        switch (uppercase(c)) {
-@@ -148,6 +158,18 @@ void EmergencyParser::update(EmergencyParser::State &state, const uint8_t c) {
+@@ -132,6 +185,9 @@ void EmergencyParser::update(EmergencyParser::State &state, const uint8_t c) {
+         #if HAS_MEDIA
+           case '5': state = EP_M5;   break;
+         #endif
++        #if ENABLED(XLB_LINK)
++          case '7': state = EP_M7;   break;
++        #endif
+         #if ENABLED(HOST_PROMPT_SUPPORT)
+           case '8': state = EP_M8;   break;
+         #endif
+@@ -148,6 +204,18 @@ void EmergencyParser::update(EmergencyParser::State &state, const uint8_t c) {
        break;
  
      case EP_M10: state = (c == '8') ? EP_M108 : EP_IGNORE; break;
@@ -201,7 +350,7 @@ index 07463a2..ce2fa72 100644
      case EP_M11: state = (c == '2') ? EP_M112 : EP_IGNORE; break;
      case EP_M4:
        switch (c) {
-@@ -168,6 +190,18 @@ void EmergencyParser::update(EmergencyParser::State &state, const uint8_t c) {
+@@ -168,6 +236,47 @@ void EmergencyParser::update(EmergencyParser::State &state, const uint8_t c) {
      #if HAS_MEDIA
        case EP_M5:  state = (c == '2') ? EP_M52  : EP_IGNORE; break;
        case EP_M52: state = (c == '4') ? EP_M524 : EP_IGNORE; break;
@@ -217,10 +366,39 @@ index 07463a2..ce2fa72 100644
 +          else if (c != ' ') state = EP_IGNORE;
 +          break;
 +      #endif
++    #endif
++
++    #if ENABLED(XLB_LINK)
++      // M7991 does the same as M524 J, M108 R and M876 S P, but does nothing at all without a matching ID.
++      case EP_M7:   state = (c == '9') ? EP_M79   : EP_IGNORE; break;
++      case EP_M79:  state = (c == '9') ? EP_M799  : EP_IGNORE; break;
++      case EP_M799: state = (c == '1') ? EP_M7991 : EP_IGNORE; break;
++      case EP_M7991:
++        switch (c) {
++          case ' ': break;
++          case 'J': state = EP_M524J;  M524_job = 0;    break;
++          case 'R': state = EP_M108R;  M108_run = 0;    break;
++          case 'P': state = EP_M7991P; M876_prompt = 0; break;
++          default: state = ISEOL(c) ? EP_RESET : EP_IGNORE;
++        }
++        break;
++      case EP_M7991P:
++        if (NUMERIC(c)) M876_prompt = (M876_prompt * 10 + (c - '0')) & 0x3FFF;
++        else if (c == 'S') state = EP_M7991S;
++        else if (c != ' ') state = ISEOL(c) ? EP_RESET : EP_IGNORE;
++        break;
++      case EP_M7991S:
++        if (NUMERIC(c)) { M876_reason = uint8_t(c - '0'); state = EP_M7991SN; }
++        else state = ISEOL(c) ? EP_RESET : EP_IGNORE;
++        break;
++      case EP_M7991SN:
++        if (ISEOL(c)) { if (enabled && M876_prompt && M876_prompt == hostui.prompt_id) hostui.handle_response(M876_reason); state = EP_RESET; }
++        else if (c != ' ') state = EP_IGNORE;
++        break;
      #endif
  
      #if ENABLED(EP_BABYSTEPPING)
-@@ -194,10 +228,26 @@ void EmergencyParser::update(EmergencyParser::State &state, const uint8_t c) {
+@@ -194,10 +303,26 @@ void EmergencyParser::update(EmergencyParser::State &state, const uint8_t c) {
            case '0' ... '9':
              state = EP_M876SN;
              M876_reason = uint8_t(c - '0');
@@ -247,7 +425,7 @@ index 07463a2..ce2fa72 100644
      #endif
  
      case EP_IGNORE:
-@@ -207,7 +257,9 @@ void EmergencyParser::update(EmergencyParser::State &state, const uint8_t c) {
+@@ -207,7 +332,9 @@ void EmergencyParser::update(EmergencyParser::State &state, const uint8_t c) {
      default:
        if (ISEOL(c)) {
          if (enabled) switch (state) {
@@ -258,7 +436,7 @@ index 07463a2..ce2fa72 100644
            case EP_M112: killed_by_M112 = true; break;
            case EP_M410: quickstop_by_M410 = true; break;
            #if ENABLED(RESONANCE_TEST)
-@@ -217,12 +269,9 @@ void EmergencyParser::update(EmergencyParser::State &state, const uint8_t c) {
+@@ -217,12 +344,9 @@ void EmergencyParser::update(EmergencyParser::State &state, const uint8_t c) {
              case EP_M293: babystep.ep_babysteps++; break;
              case EP_M294: babystep.ep_babysteps--; break;
            #endif
@@ -273,7 +451,7 @@ index 07463a2..ce2fa72 100644
              case EP_GRBL_STATUS: motion.report_position_moving(); break;
              case EP_GRBL_PAUSE:  TERN(SOFT_FEED_HOLD, realtime_ramping_pause_flag = true,  motion.quickpause_stepper()); break;
 diff --git a/Marlin/src/feature/e_parser.h b/Marlin/src/feature/e_parser.h
-index b8ed04a..de8ec98 100644
+index b8ed04a..6136090 100644
 --- a/Marlin/src/feature/e_parser.h
 +++ b/Marlin/src/feature/e_parser.h
 @@ -37,11 +37,14 @@ public:
@@ -292,30 +470,51 @@ index b8ed04a..de8ec98 100644
      #endif
      #if ENABLED(RESONANCE_TEST)
        EP_M49, EP_M496,
-@@ -50,7 +53,7 @@ public:
+@@ -49,8 +52,11 @@ public:
+     #if ENABLED(EP_BABYSTEPPING)
        EP_M2, EP_M29, EP_M293, EP_M294,
      #endif
++    #if ENABLED(XLB_LINK)
++      EP_M7, EP_M79, EP_M799, EP_M7991, EP_M7991P, EP_M7991S, EP_M7991SN,
++    #endif
      #if ENABLED(HOST_PROMPT_SUPPORT)
 -      EP_M8, EP_M87, EP_M876, EP_M876S, EP_M876SN,
 +      EP_M8, EP_M87, EP_M876, EP_M876S, EP_M876SN, EP_M876P,
      #endif
      #if ENABLED(REALTIME_REPORTING_COMMANDS)
        EP_S, EP_S0, EP_S00, EP_GRBL_STATUS,
-@@ -73,10 +76,15 @@ public:
- 
-   #if HAS_MEDIA
+@@ -75,8 +81,21 @@ public:
      static bool sd_abort_by_M524;
-+    #if ENABLED(XLB_LINK)
-+      static uint32_t M524_job;           // "M524 J<job>" only stops the print with this ID
-+      static uint32_t M108_run;           // "M108 R<id>" only cancels the PID tuning started with this ID
-+    #endif
    #endif
  
++  #if ENABLED(XLB_LINK)
++    // The IDs in the line being read. Each serial port has its own, also because one port can interrupt another.
++    struct Numbers {
++      uint32_t job;                       // "M524 J<job>" only stops the print with this ID
++      uint32_t run;                       // "M108 R<id>" only cancels the PID tuning started with this ID
++      int16_t prompt;                     // "M876 S1 P<id>" only answers the prompt with this ID. -1 for any.
++      uint8_t reason;
++    };
++  #endif
++
    #if ENABLED(HOST_PROMPT_SUPPORT)
-     static uint8_t M876_reason;
-+    static int16_t M876_prompt;           // "M876 S1 P<id>" only answers the prompt with this ID. -1 for any.
+-    static uint8_t M876_reason;
++    #if DISABLED(XLB_LINK)
++      static uint8_t M876_reason;
++      static int16_t M876_prompt;         // "M876 S1 P<id>" only answers the prompt with this ID. -1 for any.
++    #endif
      static volatile uint8_t M876_handled; // Responses already handled here, for M876 to skip from the queue
    #endif
+ 
+@@ -86,6 +105,9 @@ public:
+   FORCE_INLINE static void disable() { enabled = false; }
+ 
+   static void update(State &state, const uint8_t c);
++  #if ENABLED(XLB_LINK)
++    static void parse(State &state, const uint8_t c, Numbers &num);
++  #endif
+ 
+   static bool isEnabled() { return enabled; }
  
 diff --git a/Marlin/src/feature/host_actions.cpp b/Marlin/src/feature/host_actions.cpp
 index 94bc4db..4cc7498 100644
@@ -825,12 +1024,83 @@ index 82bed14..911d3c6 100644
  
      static bool valid() { return info.valid() && interrupted_file_exists(); }
  
+diff --git a/Marlin/src/feature/xlb_frame.h b/Marlin/src/feature/xlb_frame.h
+new file mode 100644
+index 0000000..9cb7848
+--- /dev/null
++++ b/Marlin/src/feature/xlb_frame.h
+@@ -0,0 +1,65 @@
++/**
++ * Marlin 3D Printer Firmware - PANDORE add-on for the XLB Link WiFi board
++ * GPL v3 or later, same as Marlin. See xlb_link.h.
++ */
++#pragma once
++
++#include <stdint.h>
++
++/**
++ * A cable that comes loose and touches again can join the start of one line with the end of another, and such
++ * a line can be a valid command that nobody sent. So the board sends "<CAN><command>*<CRC16 as 4 hex digits>".
++ *
++ * The first CAN (0x18) on a serial port switches that port to framed lines: From then on only lines with the
++ * right CRC count, both here and in the emergency parser. After a minute of silence the port is back to normal,
++ * so that another host can use it.
++ *
++ * Used twice for each port: in the receive interrupt for the emergency parser, and in the main loop for the queue.
++ */
++struct XLBFrame {
++  enum Result : uint8_t {
++    PASS,     // Not framed, or part of the command
++    TRAILER,  // Part of the CRC. Not for the command.
++    GOOD,     // End of a line that arrived complete
++    BAD       // End of a line to forget
++  };
++
++  bool on, mid, broken, star;
++  uint8_t digits;
++  uint16_t crc, want, got;
++  uint32_t last_ms;
++
++  void begin() { mid = broken = star = false; digits = 0; crc = 0xFFFF; }
++
++  // Before each character. Returns true when an unfinished line has to be forgotten, up to its end.
++  bool expired(const uint32_t ms) {
++    const uint32_t gap = ms - last_ms;
++    last_ms = ms;
++    if (!on || gap < 60000UL) return false;
++    const bool cut = mid;
++    on = false; begin();
++    return cut;
++  }
++
++  Result feed(const uint8_t c) {
++    if (c == 0x18) { on = true; begin(); return PASS; }
++    if (!on) return PASS;
++    if (c == '\n' || c == '\r') {
++      const Result r = !mid ? PASS : !broken && star && digits == 4 && got == want ? GOOD : BAD;
++      begin();
++      return r;
++    }
++    mid = true;
++    if (c == '*') { want = crc; got = 0; digits = 0; star = true; }
++    else if (star) {
++      const int8_t v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
++      if (v < 0 || digits >= 4) star = false;
++      else { got = got << 4 | v; digits++; }
++    }
++    // CRC-16/CCITT without a table
++    uint8_t x = uint8_t(crc >> 8) ^ c;
++    x ^= x >> 4;
++    crc = (crc << 8) ^ (uint16_t(x) << 12) ^ (uint16_t(x) << 5) ^ x;
++    return star ? TRAILER : PASS;
++  }
++};
 diff --git a/Marlin/src/feature/xlb_link.cpp b/Marlin/src/feature/xlb_link.cpp
 new file mode 100644
-index 0000000..ca2ffb5
+index 0000000..0f7106e
 --- /dev/null
 +++ b/Marlin/src/feature/xlb_link.cpp
-@@ -0,0 +1,449 @@
+@@ -0,0 +1,453 @@
 +/**
 + * Marlin 3D Printer Firmware - PANDORE add-on for the XLB Link WiFi board
 + * GPL v3 or later, same as Marlin. See xlb_link.h.
@@ -880,7 +1150,11 @@ index 0000000..ca2ffb5
 +}
 +
 +bool XLBLink::stop_matches() {
-+  return !parser.seenval('J') || (card.jobActive() && parser.value_ulong() == job);
++  if (parser.seenval('J')) return card.jobActive() && parser.value_ulong() == job;
++  // Without a job it has to stand alone. Anything behind it means that two broken lines were joined.
++  const char *p = parser.command_ptr + 1;
++  while (NUMERIC(*p) || *p == ' ') ++p;
++  return !*p;
 +}
 +
 +static bool plr_pending() { return recovery.info.valid() && !card.jobActive(); }
@@ -901,13 +1175,13 @@ index 0000000..ca2ffb5
 +void XLBLink::broadcast_recovery(FSTR_P const what) {
 +  TO_ALL_HOSTS();
 +  SERIAL_EOL(); // Never in the middle of an unfinished line
-+  SERIAL_ECHOLN(F("XLB plr="), what, F(" job="), job);
++  SERIAL_ECHOLN(F("XLB plr="), what, F(" job="), job, F(" v=3"));
 +}
 +
 +void XLBLink::report(const uint32_t token) {
 +  seed(token);
 +  const bool active = card.jobActive();
-+  SERIAL_ECHOPGM("XLB t=", token, " v=2 st=");
++  SERIAL_ECHOPGM("XLB t=", token, " v=3 st=");
 +  SERIAL_ECHO(
 +      recovery.resuming ? F("recover")
 +    : paused_for_filament_change ? F("pause")
@@ -947,7 +1221,7 @@ index 0000000..ca2ffb5
 +  SERIAL_CHAR(step); // SERIAL_ECHOPGM would print the character code
 +  SERIAL_ECHOPGM(" chg=", int(change), " id=", int(hostui.prompt_id));
 +  SERIAL_ECHOPGM(" out=", int(TERN0(HAS_FILAMENT_SENSOR, runout.filament_ran_out)), " run=", int(by_runout), " act=", int(paused_for_filament_change));
-+  SERIAL_ECHOLNPGM(" job=", job, " mask=", cancelable.state.canceled);
++  SERIAL_ECHOLNPGM(" job=", job, " mask=", cancelable.state.canceled, " v=3");
 +}
 +
 +// A command from the host. The parser can't be used for the numbers in front,
@@ -1089,7 +1363,7 @@ index 0000000..ca2ffb5
 +  if (parser.command_letter == 'M') switch (parser.codenum) {
 +    // Doesn't move and doesn't depend on the position. M799x check for themselves.
 +    case 27: case 31: case 104: case 105: case 106: case 107: case 114: case 115: case 117: case 140: case 155:
-+    case 220: case 221: case 503: case 876: case 7992 ... 7999: return;
++    case 220: case 221: case 503: case 876: case 7991 ... 7999: return;
 +  }
 +  cal_end();
 +}
@@ -1282,10 +1556,10 @@ index 0000000..ca2ffb5
 +#endif // XLB_LINK
 diff --git a/Marlin/src/feature/xlb_link.h b/Marlin/src/feature/xlb_link.h
 new file mode 100644
-index 0000000..04bfbc2
+index 0000000..4b7235c
 --- /dev/null
 +++ b/Marlin/src/feature/xlb_link.h
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,98 @@
 +/**
 + * Marlin 3D Printer Firmware - PANDORE add-on for the XLB Link WiFi board
 + * GPL v3 or later, same as Marlin.
@@ -1306,10 +1580,16 @@ index 0000000..04bfbc2
 + *   M7997 R<id> J<job> <gcode>   Run one G-code only while the print job with this ID is active.
 + *   M7998 R<id> <gcode>          Run one G-code only while the printer is idle.
 + *   M7999 T<id>                  Report the state with one "XLB t=<id> ..." line.
++ *   M7991 J<job>                 Stop this print job and no other. Handled as soon as it arrives.
++ *   M7991 R<id>                  Cancel the M303 that was started with this <id> and nothing else.
++ *   M7991 P<prompt ID> S<n>      Answer this prompt and no other.
 + *   M108 R<id>                   Cancel the M303 that was started with this <id> and nothing else.
-+ *   M524 J<job>                  Stop this print job and no other. Handled as soon as it arrives.
++ *   M524 J<job>                  Stop this print job and no other.
 + *
-+ * A CAN character (0x18) drops an unfinished line, such as one from before the host restarted.
++ * Use M7991. Half of an M524, M108 or M876 can still be a valid command.
++ *
++ * A CAN character (0x18) drops an unfinished line, such as one from before the host restarted. It also switches
++ * the port to lines with a CRC: "<CAN><command>*<CRC16>". See xlb_frame.h.
 + *
 + * All but M7999 answer "XLB run r=<id>" when accepted, then "XLB done r=<id>". Or "XLB refused r=<id> <reason>".
 + *
@@ -1317,7 +1597,7 @@ index 0000000..04bfbc2
 + * (leveling is restored) before any other command runs, when the position is no longer certain, and on a timeout.
 + *
 + * While paused:  XLB pause step=<c> chg=<filament change> id=<prompt ID> out=<no filament> run=<by runout> act=<paused> job= mask=
-+ * Answer with M876 S<n> P<prompt ID>.
++ * Answer with M7991 P<prompt ID> S<n>.
 + */
 +#pragma once
 +
@@ -1329,7 +1609,7 @@ index 0000000..04bfbc2
 +    static volatile uint32_t pid_run;         // <id> of the M303 in progress. 0 = none.
 +    static void seed(const uint32_t entropy); // The host's random IDs make job IDs differ from boot to boot
 +    static void new_job();
-+    static bool stop_matches();               // Is the "M524 J<job>" being processed for the active job?
++    static bool stop_matches();               // Is the M524 being processed meant for the active job?
 +    static const char *busy_reason(const bool in_cal=false); // Why the printer isn't idle, or nullptr
 +    static void report(const uint32_t token);
 +    static void set_step(const char s);       // Progress of a pause or filament change. 0 when it's over.
@@ -1416,7 +1696,7 @@ index dc7213b..5d0c977 100644
  }
  
 diff --git a/Marlin/src/gcode/feature/cancel/M486.cpp b/Marlin/src/gcode/feature/cancel/M486.cpp
-index 237654e..ce8013a 100644
+index 237654e..03fb001 100644
 --- a/Marlin/src/gcode/feature/cancel/M486.cpp
 +++ b/Marlin/src/gcode/feature/cancel/M486.cpp
 @@ -39,19 +39,28 @@
@@ -1429,7 +1709,7 @@ index 237654e..ce8013a 100644
 +  // "M486 A<name>" only labels the object. The name is free text, so letters in it
 +  // (e.g. the C of "ACube.stl") must not be taken for the T/S/C/P/U parameters.
 +  const char *arg = parser.command_ptr + 1;
-+  while (*arg == ' ' || NUMERIC(*arg)) ++arg;
++  while (*arg == ' ' || *arg == '\t' || NUMERIC(*arg)) ++arg;
 +  if (*arg == 'A') return;
 +
    if (parser.seen('T')) {
@@ -1572,7 +1852,7 @@ index 335f8dd..6a832d0 100644
  }
  
 diff --git a/Marlin/src/gcode/gcode.cpp b/Marlin/src/gcode/gcode.cpp
-index 26b3ef4..8c0f73a 100644
+index 26b3ef4..9963da3 100644
 --- a/Marlin/src/gcode/gcode.cpp
 +++ b/Marlin/src/gcode/gcode.cpp
 @@ -26,6 +26,7 @@
@@ -1602,11 +1882,12 @@ index 26b3ef4..8c0f73a 100644
        #endif
  
        #if ENABLED(SD_ABORT_ON_ENDSTOP_HIT)
-@@ -1177,6 +1181,17 @@ void GcodeSuite::process_parsed_command(bool no_ok/*=false*/) {
+@@ -1177,6 +1181,18 @@ void GcodeSuite::process_parsed_command(bool no_ok/*=false*/) {
          case 1001: M1001(); break;                                // M1001: [INTERNAL] Handle SD completion
        #endif
  
 +      #if ENABLED(XLB_LINK)
++        case 7991: break;                                         // M7991: Stop, cancel or answer. Handled by the emergency parser
 +        case 7992: M7992(); break;                                // M7992: Halt for a power cut, only when idle and cold
 +        case 7993: M7993(); break;                                // M7993: Run G-code in any state, with a request ID
 +        case 7994: M7994(); break;                                // M7994: Bed calibration
@@ -1620,7 +1901,7 @@ index 26b3ef4..8c0f73a 100644
        #if DGUS_LCD_UI_MKS
          case 1002: M1002(); break;                                // M1002: [INTERNAL] Tool-change and Relative E Move
        #endif
-@@ -1311,6 +1326,7 @@ void GcodeSuite::process_subcommands_now(char * gcode) {
+@@ -1311,6 +1327,7 @@ void GcodeSuite::process_subcommands_now(char * gcode) {
      if (!autoreport_paused && host_keepalive_interval && busy_state != NOT_BUSY) {
        if (PENDING(ms, next_busy_signal_ms)) return;
        PORT_REDIRECT(SerialMask::All);
@@ -1665,15 +1946,29 @@ index 4e99734..d8cd665 100644
  
  }
 diff --git a/Marlin/src/gcode/queue.cpp b/Marlin/src/gcode/queue.cpp
-index b6fe7b5..2bba52d 100644
+index b6fe7b5..b023e7d 100644
 --- a/Marlin/src/gcode/queue.cpp
 +++ b/Marlin/src/gcode/queue.cpp
-@@ -480,6 +480,14 @@ void GCodeQueue::get_serial_commands() {
+@@ -36,6 +36,9 @@ GCodeQueue queue;
+ #include "../module/temperature.h"
+ #include "../MarlinCore.h"
+ #include "../core/bug_on.h"
++#if ENABLED(XLB_LINK)
++  #include "../feature/xlb_frame.h"
++#endif
+ 
+ #if ENABLED(CREALITY_RTS)
+   #include "../lcd/rts/lcd_rts.h"
+@@ -480,6 +483,18 @@ void GCodeQueue::get_serial_commands() {
        const char serial_char = (char)c;
        SerialState &serial = serial_state[p];
  
 +      #if ENABLED(XLB_LINK)
-+        if (serial_char == 0x18) {      // CAN: Drop the unfinished line of a host that was restarted
++        static XLBFrame frames[NUM_SERIAL];
++        XLBFrame &frame = frames[p];
++        if (frame.expired(millis())) { serial.count = 0; serial.input_state = PS_EOL; }
++        const XLBFrame::Result framed = frame.feed(serial_char);
++        if (serial_char == 0x18 || framed == XLBFrame::BAD) { // Drop an unfinished or damaged line
 +          serial.input_state = PS_NORMAL;
 +          serial.count = 0;
 +          continue;
@@ -1683,7 +1978,25 @@ index b6fe7b5..2bba52d 100644
        if (ISEOL(serial_char)) {
  
          // Reset our state, continue if the line was empty
-@@ -556,7 +564,8 @@ void GCodeQueue::get_serial_commands() {
+@@ -488,6 +503,17 @@ void GCodeQueue::get_serial_commands() {
+ 
+         char* command = serial.line_buffer;
+ 
++        #if ENABLED(XLB_LINK)
++          if (framed == XLBFrame::GOOD) {
++            char * const crc = strrchr(command, '*');
++            if (crc && strlen(crc) == 5) *crc = '\0';
++            // The emergency parser did these when they arrived. By now they could hit something else.
++            if (*command == 'M') switch (parser.dec_to_long(command + 1)) {
++              case 108: case 112: case 410: case 524: case 876: case 7991: continue;
++            }
++          }
++        #endif
++
+         while (*command == ' ') command++;                   // Skip leading spaces
+         char *npos = (*command == 'N') ? command : nullptr;  // Require the N parameter to start the line
+ 
+@@ -556,7 +582,8 @@ void GCodeQueue::get_serial_commands() {
  
          // Process critical commands early
          if (command[0] == 'M') switch (command[3]) {
@@ -2207,7 +2520,7 @@ index 7b460e5..bc308d1 100644
      //
      // Auto Z-Align
 diff --git a/Marlin/src/module/settings.cpp b/Marlin/src/module/settings.cpp
-index 3db149e..604950b 100644
+index 3db149e..01f20f1 100644
 --- a/Marlin/src/module/settings.cpp
 +++ b/Marlin/src/module/settings.cpp
 @@ -66,6 +66,9 @@
@@ -2264,6 +2577,29 @@ index 3db149e..604950b 100644
  
      //
      // UBL Mesh
+@@ -2290,8 +2302,8 @@ void MarlinSettings::postprocess() {
+         EEPROM_READ(start);                            // 2 ints
+         #if ENABLED(AUTO_BED_LEVELING_BILINEAR)
+           if (grid_max_x == (GRID_MAX_POINTS_X) && grid_max_y == (GRID_MAX_POINTS_Y)) {
+-            if (!validating) set_bed_leveling_enabled(false);
+-            bedlevel.set_grid(spacing, start);
++            // spacing and start aren't filled in while validating, so don't touch the active grid then
++            if (!validating) { set_bed_leveling_enabled(false); bedlevel.set_grid(spacing, start); }
+             EEPROM_READ(bedlevel.z_values);            // 9 to 256 floats
+           }
+           else if (grid_max_x > (GRID_MAX_POINTS_X) || grid_max_y > (GRID_MAX_POINTS_Y)) {
+@@ -3235,6 +3247,11 @@ void MarlinSettings::postprocess() {
+     switch (eeprom_error) {
+       case ERR_EEPROM_NOERR:
+         if (!validating) postprocess();
++        #if ALL(XLB_LINK, HAS_MESH) && DISABLED(AUTO_BED_LEVELING_UBL)
++          // The state isn't stored, so after a power cycle the stored mesh would stay unused unless the G-code
++          // has M420 S1. Turn it on here and RESTORE_LEVELING_AFTER_G28 keeps it. No effect without a valid mesh.
++          if (!validating) set_bed_leveling_enabled(true);
++        #endif
+         break;
+       case ERR_EEPROM_SIZE:
+         DEBUG_ECHO_MSG("Index: ", eeprom_index - (EEPROM_OFFSET), " Size: ", datasize());
 diff --git a/Marlin/src/module/settings.h b/Marlin/src/module/settings.h
 index 4313def..fc8bbb8 100644
 --- a/Marlin/src/module/settings.h
@@ -2314,6 +2650,80 @@ index 54f72b1..f2e9f66 100644
  #elif MB(MKS_E3D_V2)
    #include "stm32f4/pins_MKS_E3D_V2.h"              // STM32F4                              env:mks_e3d_v2
  #elif MB(PRUSA_BUDDY)
+diff --git a/Marlin/src/pins/stm32f4/pins_ARMED.h b/Marlin/src/pins/stm32f4/pins_ARMED.h
+index 09509b5..8e1f803 100644
+--- a/Marlin/src/pins/stm32f4/pins_ARMED.h
++++ b/Marlin/src/pins/stm32f4/pins_ARMED.h
+@@ -1,5 +1,5 @@
+ /**
+- * Marlin 3D Printer Firmware
++ * Marlin 3D Printer Firmware  00
+  * Copyright (c) 2020 MarlinFirmware [https://github.com/MarlinFirmware/Marlin]
+  *
+  * Based on Sprinter and grbl.
+diff --git a/Marlin/src/pins/stm32f4/pins_FLY_CDY_V3.h b/Marlin/src/pins/stm32f4/pins_FLY_CDY_V3.h
+index 5dbdd81..2f8aad5 100644
+--- a/Marlin/src/pins/stm32f4/pins_FLY_CDY_V3.h
++++ b/Marlin/src/pins/stm32f4/pins_FLY_CDY_V3.h
+@@ -1,5 +1,5 @@
+ /**
+- * Marlin 3D Printer Firmware
++ * Marlin 3D Printer Firmware FLY
+  * Copyright (c) 2025 MarlinFirmware [https://github.com/MarlinFirmware/Marlin]
+  *
+  * Based on Sprinter and grbl.
+@@ -64,12 +64,18 @@
+ // Limit Switches
+ //
+ #define X_MIN_PIN                           PC7
+-#define X_MAX_PIN                           PC6
++// #define X_MAX_PIN                           PC6
+ #define Y_MIN_PIN                           PD11
+ #define Y_MAX_PIN                           PD10
+ #define Z_MIN_PIN                           PB10
+ #define Z_MAX_PIN                           PB11
+ 
++//
++// Misc. Functions
++//
++#ifndef FIL_RUNOUT_PIN
++  #define FIL_RUNOUT_PIN                    PC6   // MT_DET_1
++#endif
+ //
+ // Laser
+ //
+@@ -149,10 +155,14 @@
+ #define HEATER_2_PIN                        PD14
+ #define HEATER_BED_PIN                      PB0
+ 
+-#define FAN0_PIN                            PA0
+-#define FAN1_PIN                            PA1
++#define FAN0_PIN                            PA1
++// #define FAN1_PIN                            PA1
+ #define FAN2_PIN                            PA2
+ 
++#ifndef E0_AUTO_FAN_PIN
++  #define E0_AUTO_FAN_PIN                    PA0  // Enabled in Configuration_adv.h
++#endif
++//
+ /**
+  *        ------                ------
+  *  NC   | 1  2 | PA9     PA6  | 1  2 | PA5
+diff --git a/Marlin/src/pins/stm32f4/pins_MKS_ROBIN_NANO_V3_common.h b/Marlin/src/pins/stm32f4/pins_MKS_ROBIN_NANO_V3_common.h
+index 021f240..f6145a6 100644
+--- a/Marlin/src/pins/stm32f4/pins_MKS_ROBIN_NANO_V3_common.h
++++ b/Marlin/src/pins/stm32f4/pins_MKS_ROBIN_NANO_V3_common.h
+@@ -136,8 +136,8 @@
+ #define HEATER_1_PIN                        PB0   // HEATER2
+ #define HEATER_BED_PIN                      PA0   // HOT BED
+ 
+-#define FAN0_PIN                            PC14  // FAN
+-#define FAN1_PIN                            PB1   // FAN1
++#define FAN0_PIN                            PB1  // FAN
++// #define FAN1_PIN                            PC14   // FAN1
+ 
+ //
+ // Thermocouples
 diff --git a/Marlin/src/pins/stm32f4/pins_MM_PANDORE.h b/Marlin/src/pins/stm32f4/pins_MM_PANDORE.h
 new file mode 100644
 index 0000000..3242e1a
@@ -3017,6 +3427,35 @@ index 08d7d84..652c830 100644
    static void pauseSDPrint()       { flag.sdprinting = false; }
    static bool isPrinting()         { return flag.sdprinting; }
    static bool isStillPrinting()    { return flag.sdprinting && !flag.abort_sd_printing; }
+diff --git a/buildroot/share/PlatformIO/scripts/configuration.py b/buildroot/share/PlatformIO/scripts/configuration.py
+old mode 100755
+new mode 100644
+diff --git a/buildroot/share/PlatformIO/variants/MARLIN_F407VE/variant_generic.cpp b/buildroot/share/PlatformIO/variants/MARLIN_F407VE/variant_generic.cpp
+index 6a4a651..a927273 100644
+--- a/buildroot/share/PlatformIO/variants/MARLIN_F407VE/variant_generic.cpp
++++ b/buildroot/share/PlatformIO/variants/MARLIN_F407VE/variant_generic.cpp
+@@ -92,7 +92,7 @@ const PinName digitalPin[] = {
+   PE_15,  PB_10,
+   PB_11,  PB_12,  // D70, D71
+   PB_13,  PB_14,
+-  PB_4,
++  PB_4,  
+ };
+ 
+ // Analog (Ax) pin number array, used by STM32duino 2.x. Ax is digital pin NUM_ANALOG_FIRST + x.
+diff --git a/buildroot/share/PlatformIO/variants/MARLIN_F407VE/variant_generic.h b/buildroot/share/PlatformIO/variants/MARLIN_F407VE/variant_generic.h
+index 3444315..c457574 100644
+--- a/buildroot/share/PlatformIO/variants/MARLIN_F407VE/variant_generic.h
++++ b/buildroot/share/PlatformIO/variants/MARLIN_F407VE/variant_generic.h
+@@ -121,7 +121,7 @@ extern "C" {
+ #define PB4  74
+ 
+ // This must be a literal
+-#define NUM_DIGITAL_PINS        75
++#define NUM_DIGITAL_PINS        78
+ // This must be a literal with a value less than or equal to MAX_ANALOG_INPUTS
+ #define NUM_ANALOG_INPUTS       14
+ #define NUM_ANALOG_FIRST        44
 diff --git a/buildroot/share/PlatformIO/variants/MARLIN_MM_PANDORE/PeripheralPins.c b/buildroot/share/PlatformIO/variants/MARLIN_MM_PANDORE/PeripheralPins.c
 new file mode 100644
 index 0000000..03b8d0c

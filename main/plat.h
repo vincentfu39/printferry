@@ -5,7 +5,7 @@ namespace xlb {
 class App;
 bool link_same();                // 目前的連線用的就是設定的鮑率（usb_link.cpp、uart_link.cpp）
 struct EspPlatform : Platform {
-  uint64_t ms() override; time_t now() override;
+  uint64_t ms() override; time_t now() override; size_t room() override;
   void random(uint8_t *d, size_t n) override;
   void pbkdf2(const std::string &pw, const uint8_t *salt, size_t sn, uint32_t iter, uint8_t out[32]) override;
   std::string data_dir() override { return "/fs"; }
@@ -13,6 +13,7 @@ struct EspPlatform : Platform {
   bool in_setup_ap() override;
   void settings_changed(bool network) override;
   bool link_settled() override { return !link_dirty && !link_busy && link_same(); }
+  bool cut() override; bool cut(bool on) override;
   void restart() override;
   Push push(const std::string &url, const std::string &json, std::string &err) override;
   bool photo(const std::string &camera, const std::string &url, std::string &err) override;
@@ -23,7 +24,8 @@ struct EspPlatform : Platform {
   bool ota_end(bool commit, std::string &err) override;
   std::atomic<bool> net_dirty{false}, ha_dirty{false}, link_dirty{false}, link_busy{false};
 };
-bool fs_mount();
+void cut_begin(bool erased);     // 要在 fs_mount 之前
+bool fs_mount(); void fs_format();
 // net.cpp
 void net_start(App &app);
 void net_tick();                 // 斷線重試、備援熱點

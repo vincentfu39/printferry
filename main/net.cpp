@@ -21,6 +21,7 @@ static App *s_app; static esp_netif_t *s_sta, *s_ap;
 static std::atomic<bool> s_online{false}, s_ap_on{false}, s_want{false}, s_scanning{false};
 static std::atomic<int64_t> s_offline_since{0};
 static char s_ip[16] = ""; static std::mutex s_m;
+static std::string s_host; static bool s_mdns = false;      // 只有 net_start 和 net_tick 會動
 
 bool net_online() { return s_online; }
 std::string net_ip() { std::lock_guard<std::mutex> l(s_m); return s_ip; }
@@ -32,7 +33,7 @@ static void on_wifi(void *, esp_event_base_t b, int32_t id, void *data) {
   else if (b == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
     const auto *e = (ip_event_got_ip_t *)data;
     { std::lock_guard<std::mutex> l(s_m); esp_ip4addr_ntoa(&e->ip_info.ip, s_ip, sizeof s_ip); }
-    s_online = true; ESP_LOGI(TAG, "已連上 WiFi：http://%s  或 http://printferry.local", s_ip);
+    s_online = true; ESP_LOGI(TAG, "已連上 WiFi：http://%s  或 http://%s.local", s_ip, s_app->settings().host.c_str());
   }
 }
 
@@ -89,7 +90,7 @@ void net_start(App &app) {
   s_app = &app;
   ESP_ERROR_CHECK(esp_netif_init());
   s_sta = esp_netif_create_default_wifi_sta(); s_ap = esp_netif_create_default_wifi_ap();
-  esp_netif_set_hostname(s_sta, "printferry");
+  s_host = app.settings().host; esp_netif_set_hostname(s_sta, s_host.c_str());
   wifi_init_config_t wc = WIFI_INIT_CONFIG_DEFAULT();
   ESP_ERROR_CHECK(esp_wifi_init(&wc));
   esp_wifi_set_storage(WIFI_STORAGE_RAM);
@@ -102,7 +103,7 @@ void net_start(App &app) {
   if (!app.settings().configured()) set_ap(true);
   apply_sta();
   if (mdns_init() == ESP_OK) {
-    mdns_hostname_set("printferry"); mdns_instance_name_set("PrintFerry");
+    mdns_hostname_set(s_host.c_str()); s_mdns = true; mdns_instance_name_set("PrintFerry");
     mdns_service_add(nullptr, "_http", "_tcp", 80, nullptr, 0);
     mdns_txt_item_t t[] = {{"path", "/"}, {"api", "0.1"}, {"version", "1.9.0"}};
     mdns_service_add(nullptr, "_octoprint", "_tcp", 80, t, 3);      // 讓 OrcaSlicer 搜尋得到
@@ -117,6 +118,8 @@ void net_tick() {
   static int64_t last = 0;
   const int64_t now = esp_timer_get_time();
   if (pl.net_dirty.exchange(false) && s_app->settings().configured()) apply_sta();
+  // 改網址名稱不用重新連線；分享器上看到的名稱下次連線時才會換
+  if (const std::string h = s_app->settings().host; h != s_host) { s_host = h; esp_netif_set_hostname(s_sta, h.c_str()); if (s_mdns) mdns_hostname_set(h.c_str()); }
   if (!s_want || s_scanning) return;
   if (!s_online && now - last > 10000000) { last = now; esp_wifi_connect(); }
   // 連不上超過 3 分鐘就開熱點，讓使用者仍能登入修改；連上後自動關閉

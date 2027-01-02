@@ -64,7 +64,7 @@ std::string App::queue_str() const {
   for (size_t i = 0; i < queue_.size(); i++) o += fmtf("%s{\"id\":%u,\"size\":%u,\"file\":", i ? "," : "", (unsigned)queue_[i].id, (unsigned)queue_[i].size) + jstr(queue_[i].sfn) + ",\"name\":" + jstr(queue_[i].name) + "}";
   return o + "]";
 }
-std::string App::spools_json() { std::lock_guard<std::mutex> l(m_); return spools_str(); }
+std::string App::spools_json() { std::lock_guard<std::mutex> l(m_); std::string o = spools_str(); if (unread(SPOOLS)) o.insert(1, "\"ready\":false,"); return o; }
 std::string App::queue_json() { std::lock_guard<std::mutex> l(m_); return queue_str(); }
 std::string App::stats_json() {
   std::lock_guard<std::mutex> l(m_);
@@ -101,7 +101,7 @@ void App::wear(uint32_t secs, bool E) {
     const double old = stats_.svc[i].secs, at = cfg_.svc_h[i] * 3600.0; stats_.svc[i].secs += secs;
     if (at > 0 && old < at && old + secs >= at) due += (due.empty() ? "" : E ? ", " : "、") + std::string(N[i][E]);      // 剛好跨過的那一次才通知
   }
-  if (!due.empty()) notice(E ? "Maintenance due" : "該保養了", due, false);
+  if (!due.empty() && cfg_.svc_on) notice(E ? "Maintenance due" : "該保養了", due, false);
 }
 
 // ---------------------------------------------------------------- 第一層
@@ -157,7 +157,7 @@ static bool fields_ok(const cJSON *b) {
   const cJSON *u = cJSON_GetObjectItemCaseSensitive(b, "use"); return !u || cJSON_IsBool(u);
 }
 bool App::stock_op(const std::string &op, const cJSON *b, OpResult &r) {
-  const bool sp = op == "spool_save" || op == "spool_use" || op == "spool_del", qu = op == "queue_add" || op == "queue_del" || op == "queue_up" || op == "queue_start";
+  const bool sp = op == "spool_restore" || op == "spool_save" || op == "spool_use" || op == "spool_del", qu = op == "queue_add" || op == "queue_del" || op == "queue_up" || op == "queue_start";
   if (!sp && !qu && op != "serviced") return false;
   if (!fields_ok(b)) { r = {false, "資料格式不正確"}; return true; }
   if (unread(sp ? SPOOLS : qu ? QUEUE : STATS)) { r = {false, "板子一時讀不到之前的紀錄，請稍後再試"}; return true; }
@@ -169,6 +169,25 @@ bool App::stock_op(const std::string &op, const cJSON *b, OpResult &r) {
     if (!k.empty() && std::none_of(K, K + 3, [&](const char *x) { return k == x; })) { r = {false, "沒有這個保養項目"}; return true; }
     { std::lock_guard<std::mutex> l(m_); for (int i = 0; i < 3; i++) if (k.empty() || k == K[i]) stats_.svc[i] = {0, plat.now()}; stats_dirty_ = true; }
     done("已記下這次保養"); return true;
+  }
+  if (op == "spool_restore") {                    // 從備份還原：全部正確、而且現在一捲都沒有，才一次放進去
+    std::vector<Spool> v; int use = -1; const cJSON *L = cJSON_GetObjectItemCaseSensitive(b, "list"), *C = cJSON_GetObjectItemCaseSensitive(b, "check");
+    bool good = (!C || cJSON_IsBool(C)) && cJSON_IsArray(L) && cJSON_GetArraySize(L) <= (int)MAX_SPOOLS;
+    if (good) for (const cJSON *e = L->child; e && good; e = e->next) {
+      const double left = jn(e, "left", -1), price = jn(e, "price", -1); const std::string color = js(e, "color", "?");
+      good = cJSON_IsObject(e) && fields_ok(e) && left >= 0 && left <= 20000 && price >= 0 && price <= 1000000 && color_ok(color); if (!good) break;
+      Spool n; n.left = left; n.price = price; n.color = color; n.name = clip(js(e, "name"), 60); n.material = clip(js(e, "material"), 16); if (jb(e, "use", false)) { good = use < 0; use = (int)v.size(); } v.push_back(n);      // 使用中的只能有一捲
+    }
+    if (!good) { r = {false, "備份檔裡的線材資料不正確"}; return true; }
+    if (jb(b, "check", false)) { r = {true, ""}; return true; }
+    {
+      std::lock_guard<std::mutex> l(m_);
+      if (!spools_.empty()) { r = {false, "已經有線材紀錄，沒有更動"}; return true; }
+      if (use >= 0 && !can_settle(ps)) { r = UNSETTLED; return true; }
+      for (auto &n : v) { n.id = new_id(); spools_.push_back(n); }
+      if (use >= 0) { charge_so_far(); use_ = spools_[use].id; } spool_dirty_ = true;
+    }
+    done("已還原線材"); return true;
   }
   if (op == "spool_save") {                       // 有 id 是修改，沒有是新增。沒帶的欄位維持原樣
     const double left = jn(b, "left", -1), price = jn(b, "price", -1); std::string color = js(b, "color", "?");

@@ -70,9 +70,10 @@ static void on_msc(const msc_host_event_t *e, void *) {
 }
 
 // 轉接晶片與 Arduino 類主機板用 DTR／RTS 接重置腳：開啟連線時若拉動它，正在列印的印表機會重開。
-// 所以這些一律不碰；只有主機板自己的 USB（例如 STM32）才需要 DTR 表示電腦已連上。
+// 所以預設一律不碰。只有確定是晶片自己的 USB、不接重置腳的，才拉 DTR 表示電腦已連上（不拉的話它不會送資料）：
+// STM32（0483、1EAF）、LPC176x（1D50）、RP2040（2E8A）。
 static bool bridge(uint32_t id) { const uint16_t v = id >> 16; return v == 0x1A86 || v == 0x10C4 || v == 0x0403; }
-static bool arduino(uint32_t id) { const uint16_t v = id >> 16; return v == 0x2341 || v == 0x2A03 || v == 0x1B4F; }
+static bool native(uint32_t id) { const uint16_t v = id >> 16; return v == 0x0483 || v == 0x1EAF || v == 0x1D50 || v == 0x2E8A; }
 static esp_err_t open_port(uint32_t id, cdc_acm_host_open_config_t &c, cdc_acm_dev_hdl_t *h) {
   if (!bridge(id)) return cdc_acm_host_open_v2(&c, h);
   const cdc_acm_host_device_config_t d = {.connection_timeout_ms = 500, .out_buffer_size = 512, .in_buffer_size = 512, .event_cb = on_event, .data_cb = on_rx, .user_arg = nullptr};
@@ -117,7 +118,7 @@ static void manager_task(void *) {
         const int rate = s_baud;
         cdc_acm_line_coding_t lc = {.dwDTERate = (uint32_t)rate, .bCharFormat = 0, .bParityType = 0, .bDataBits = 8};
         // 設定沒成功印表機可能不會送資料：關掉重來，不要假裝已連線
-        if (cdc_acm_host_line_coding_set(h, &lc) != ESP_OK || (!bridge(id) && !arduino(id) && cdc_acm_host_set_control_line_state(h, true, false) != ESP_OK)) {
+        if (cdc_acm_host_line_coding_set(h, &lc) != ESP_OK || (native(id) && cdc_acm_host_set_control_line_state(h, true, false) != ESP_OK)) {
           ESP_LOGW(TAG, "序列埠設定失敗，重試");
           cdc_acm_host_close(h); s_cdc_lost = false;
           vTaskDelay(pdMS_TO_TICKS(1000));

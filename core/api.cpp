@@ -1,5 +1,5 @@
 #include "api.h"
-#include "cJSON.h"
+#include "cj.h"
 #include "multipart.h"
 #include <algorithm>
 #include <cctype>
@@ -14,12 +14,16 @@ static constexpr uint64_t SESSION_MS = 30ull * 86400 * 1000;
 static Reply err(int st, const std::string &m) { Reply r; r.status = st; r.body = "{\"ok\":false,\"msg\":" + jstr(m) + "}"; return r; }
 static Reply ok(const std::string &m = "") { Reply r; r.body = "{\"ok\":true,\"msg\":" + jstr(m) + "}"; return r; }
 static Reply json(std::string b) { Reply r; r.body = std::move(b); return r; }
-static Reply from(const OpResult &o) { return o.ok ? ok(o.msg) : err(409, o.msg); }
+static Reply from(const OpResult &o) {
+  Reply r = o.ok ? ok(o.msg) : err(409, o.msg);
+  if (o.msg.find(UNSAVED) != std::string::npos) r.body.insert(r.body.size() - 1, ",\"unsaved\":true");
+  return r;
+}
 
 using J = std::unique_ptr<cJSON, void (*)(cJSON *)>;
 static J read_json(Req &r) {
   std::string b;
-  if (r.length <= 0 || r.length > 8192) return J(nullptr, cJSON_Delete);
+  if (r.length <= 0 || r.length > 24576) return J(nullptr, cJSON_Delete);
   char t[512];
   while ((int64_t)b.size() < r.length) { const int n = r.read(t, std::min<size_t>(sizeof t, r.length - b.size())); if (n <= 0) return J(nullptr, cJSON_Delete); b.append(t, n); }
   J j(cJSON_Parse(b.c_str()), cJSON_Delete);
@@ -36,7 +40,7 @@ bool Api::is_urgent(const std::string &p) { return p == "/api/stop" || p == "/ap
 bool Api::is_slow(const std::string &m, const std::string &p) {
   if (is_urgent(p)) return false;
   if (m == "POST") return true;
-  return p == "/api/tune" || p == "/api/files" || p == "/api/wifi/scan" || p == "/api/meta" || p == "/api/thumb";
+  return p == "/api/tune" || p == "/api/mesh" || p == "/api/files" || p == "/api/wifi/scan" || p == "/api/meta" || p == "/api/thumb";
 }
 
 std::string Api::new_session() {
@@ -100,8 +104,9 @@ Reply Api::login(Req &r) {
 static std::string clean(const std::string &s, size_t max) { std::string o; for (unsigned char c : s) if (c >= 0x20 && c != 0x7F) o += c; return o.substr(0, max); }
 
 Reply Api::setup(Req &r) {
-  Settings s = app_.settings();
   J j = read_json(r);
+  std::lock_guard<std::mutex> io(app_.cfg_io); Settings s = app_.settings();
+  if (s.configured()) return err(409, "已經設定過了，請重新整理網頁");      // 兩個人同時送出：只有先到的有效
   if (!j) return err(400, "資料格式不正確");
   std::string pw;
   gets(j.get(), "ssid", s.ssid); gets(j.get(), "wifi_pass", s.wifi_pass); gets(j.get(), "password", pw); gets(j.get(), "name", s.name); { std::string v; if (gets(j.get(), "lang", v) && v == "en") { s.lang = v; if (s.name == "3D 印表機") s.name = "3D printer"; } }
@@ -119,17 +124,20 @@ Reply Api::setup(Req &r) {
 
 Reply Api::settings_get() {
   const Settings s = app_.settings();
-  return json("{\"name\":" + jstr(s.name) + fmtf(",\"bed_x\":%d,\"bed_y\":%d,\"nozzle_max\":%d,\"bed_max\":%d,\"baud\":%d", s.bed_x, s.bed_y, s.nozzle_max, s.bed_max, s.baud) + ",\"ssid\":" + jstr(s.ssid) + ",\"api_key\":" + jstr(s.api_key) + ",\"mqtt_on\":" + (s.mqtt_on ? "true" : "false") +
+  return json("{\"name\":" + jstr(s.name) + fmtf(",\"rev\":%u", (unsigned)s.rev) + fmtf(",\"bed_x\":%d,\"bed_y\":%d,\"nozzle_max\":%d,\"bed_max\":%d,\"baud\":%d", s.bed_x, s.bed_y, s.nozzle_max, s.bed_max, s.baud) + ",\"ssid\":" + jstr(s.ssid) + ",\"api_key\":" + jstr(s.api_key) + ",\"mqtt_on\":" + (s.mqtt_on ? "true" : "false") +
     ",\"mqtt_host\":" + jstr(s.mqtt_host) + ",\"mqtt_port\":" + std::to_string(s.mqtt_port) + ",\"mqtt_user\":" + jstr(s.mqtt_user) + ",\"mqtt_has_pass\":" + (s.mqtt_pass.empty() ? "false" : "true") +
     ",\"camera\":" + jstr(s.camera) + ",\"ntfy_on\":" + (s.ntfy_on ? "true" : "false") + ",\"ntfy_server\":" + jstr(s.ntfy_server) + ",\"ntfy_topic\":" + jstr(s.ntfy_topic) +
     ",\"first_on\":" + (s.first_on ? "true" : "false") + ",\"photo_on\":" + (s.photo_on ? "true" : "false") + ",\"snap\":" + jstr(s.snap) + fmtf(",\"svc_oil\":%d,\"svc_belt\":%d,\"svc_nozzle\":%d,\"watts\":%d,\"kwh\":%.4g", s.svc_h[0], s.svc_h[1], s.svc_h[2], s.watts, s.kwh) + ",\"cur\":" + jstr(s.cur) +
+    ",\"done_on\":" + (s.done_on ? "true" : "false") + ",\"fail_on\":" + (s.fail_on ? "true" : "false") + ",\"svc_on\":" + (s.svc_on ? "true" : "false") + ",\"host\":" + jstr(s.host) +
     ",\"off_on\":" + (s.off_on ? "true" : "false") + ",\"off_url\":" + jstr(s.off_url) + ",\"lang\":" + jstr(s.lang) + ",\"net\":" + app_.plat.net_json() + ",\"sys\":" + app_.plat.sys_json() + "}");
 }
 
 Reply Api::settings_post(Req &r) {
   J j = read_json(r);
   if (!j) return err(400, "資料格式不正確");
+  std::lock_guard<std::mutex> io(app_.cfg_io);      // 兩個人同時存：排隊，後面的從前面存好的開始改
   Settings s = app_.settings(); std::string v; bool net = false;
+  if (cJSON_GetObjectItemCaseSensitive(j.get(), "rev") && jn(j.get(), "rev", -1) != (double)s.rev) return err(409, "別的分頁剛改過設定，請重新打開這一頁再改");
   if (gets(j.get(), "name", v)) { v = clean(v, 48); if (v.empty()) return err(400, "請填名稱"); s.name = v; }
   if (gets(j.get(), "camera", v)) {
     v = clean(v, 200);
@@ -154,9 +162,13 @@ Reply Api::settings_post(Req &r) {
   }
   if (const cJSON *p = cJSON_GetObjectItemCaseSensitive(j.get(), "first_on")) s.first_on = cJSON_IsTrue(p);
   if (const cJSON *p = cJSON_GetObjectItemCaseSensitive(j.get(), "photo_on")) s.photo_on = cJSON_IsTrue(p);
+  s.done_on = jb(j.get(), "done_on", s.done_on); s.fail_on = jb(j.get(), "fail_on", s.fail_on); s.svc_on = jb(j.get(), "svc_on", s.svc_on);
+  if (gets(j.get(), "host", v)) { v = lower(trim(v)); if (!valid_host(v)) return err(400, "網址名稱只能用英文字母、數字和 -，最多 32 個字"); s.host = v; }
   if (s.photo_on && s.snap.empty()) return err(400, "請先填拍照用的網址");
+  const std::string mq = s.mqtt_host + '\n' + s.mqtt_user;
   if (gets(j.get(), "mqtt_host", v)) s.mqtt_host = clean(v, 64);
   if (gets(j.get(), "mqtt_user", v)) s.mqtt_user = clean(v, 64);
+  if (mq != s.mqtt_host + '\n' + s.mqtt_user) s.mqtt_pass.clear();      // 舊的密碼不能送到另一台伺服器
   if (gets(j.get(), "mqtt_pass", v) && !v.empty()) s.mqtt_pass = clean(v, 128);
   if (const cJSON *p = cJSON_GetObjectItemCaseSensitive(j.get(), "mqtt_port")) { if (!cJSON_IsNumber(p) || p->valueint < 1 || p->valueint > 65535) return err(400, "MQTT 連接埠不正確"); s.mqtt_port = p->valueint; }
   if (const cJSON *p = cJSON_GetObjectItemCaseSensitive(j.get(), "mqtt_on")) s.mqtt_on = cJSON_IsTrue(p);
@@ -207,7 +219,7 @@ Reply Api::settings_post(Req &r) {
     std::lock_guard<std::mutex> l(m_);
     sess_.erase(std::remove_if(sess_.begin(), sess_.end(), [&](const Session &x) { return x.token != t; }), sess_.end());
   }
-  return ok(net ? "已儲存，正在切換 WiFi" : "已儲存");
+  Reply x = ok(net ? "已儲存，正在切換 WiFi" : "已儲存"); x.body.insert(x.body.size() - 1, fmtf(",\"rev\":%u", (unsigned)app_.settings().rev)); return x;
 }
 
 static constexpr size_t RX = 8192;
@@ -303,11 +315,11 @@ Reply Api::ota(Req &r) {
 Reply Api::octo(Req &r) {
   if (r.path == "/api/version") return json("{\"api\":\"0.1\",\"server\":\"1.9.0\",\"text\":\"OctoPrint (PrintFerry)\"}");
   const PState s = app_.pr.state(); const JobInfo j = app_.job();
-  const bool pr = s.job == Job::Printing, pa = s.job == Job::Paused;
-  const char *text = !s.connected ? "Offline" : s.halted ? "Error" : pr ? "Printing" : pa ? "Paused" : "Operational";
+  const bool bad = s.halted || s.panic, up = s.ready && !bad, pr = !bad && s.job == Job::Printing, pa = !bad && s.job == Job::Paused;
+  std::string why; const char *text = !s.connected ? "Offline" : bad ? "Error" : pr ? "Printing" : pa ? "Paused" : "Operational";
   if (r.path == "/api/printer")
     return json(fmtf("{\"temperature\":{\"tool0\":{\"actual\":%.1f,\"target\":%.0f},\"bed\":{\"actual\":%.1f,\"target\":%.0f}},\"state\":{\"text\":\"%s\",\"flags\":{\"operational\":%s,\"printing\":%s,\"paused\":%s,\"ready\":%s,\"error\":%s}}}",
-      s.nozzle, s.nozzle_set, s.bed, s.bed_set, text, s.ready ? "true" : "false", pr ? "true" : "false", pa ? "true" : "false", s.ready && !pr && !pa ? "true" : "false", s.halted ? "true" : "false"));
+      s.nozzle, s.nozzle_set, s.bed, s.bed_set, text, up ? "true" : "false", pr ? "true" : "false", pa ? "true" : "false", up && !pr && !pa && app_.idle_ready(why) ? "true" : "false", bad ? "true" : "false"));
   const int rem = j.active ? app_.job_remaining_min(j, s) : -1;
   return json("{\"job\":{\"file\":{\"name\":" + (j.active ? jstr(j.name) : std::string("null")) + fmtf(",\"size\":%u}},\"progress\":{\"completion\":%.2f,\"printTime\":%u,\"printTimeLeft\":%s},\"state\":\"%s\",\"printferry\":{\"state\":\"%s\",\"job\":%u,\"mode\":\"%s\",\"layer\":%d,\"layers\":%d}}",
     (unsigned)s.size, s.size ? 100.0 * s.pos / s.size : 0.0, j.active ? (unsigned)((app_.plat.ms() - j.started_ms) / 1000) : 0u, rem < 0 ? "null" : std::to_string(rem * 60).c_str(), text,
@@ -372,8 +384,10 @@ Reply Api::handle(Req &r) {
   if (p == "/api/stats") return json(app_.stats_json());
   if (p == "/api/spools") return json(app_.spools_json());
   if (p == "/api/queue") return json(app_.queue_json());
+  if (p == "/api/custom") return json(app_.custom_json());
   if (p == "/api/settings") return settings_get();
   if (p == "/api/tune") { OpResult o; const std::string t = app_.tune_json(o); return o.ok ? json(t) : err(409, o.msg); }
+  if (p == "/api/mesh") { OpResult o; const std::string t = app_.mesh_json(o); return o.ok ? json(t) : err(409, o.msg); }
   if (p == "/api/wifi/scan") return json(app_.plat.scan_json());
   if (p == "/api/files") { OpResult o; return json(app_.files_json(query_param(r.query, "refresh") == "1", o)); }
   if (p == "/api/log") {

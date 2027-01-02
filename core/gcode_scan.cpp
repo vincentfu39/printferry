@@ -16,6 +16,7 @@ int GcodeMeta::obj_at(uint32_t pos) const {
 }
 int GcodeMeta::remaining_min_at(uint32_t pos) const {
   const int l = layer_at(pos);
+  if (layers.empty() && est_sec && bytes) return pos >= bytes ? 0 : (int)((est_sec * (double)(bytes - pos) / bytes + 59) / 60);      // 沒有每層的資料：照檔案進度算
   if (l < 0) return est_sec ? (int)((est_sec + 59) / 60) : (!layers.empty() && layers[0].rem_min != 0xFFFF ? layers[0].rem_min : -1);
   if (layers[l].rem_min == 0xFFFF) return -1;
   const bool last = l + 1 >= (int)layers.size();
@@ -41,31 +42,59 @@ std::string pretty_object_name(const std::string &raw) {
 static const char *skip_number(const char *s) {
   if (*s != 'N' || !(s[1] >= '0' && s[1] <= '9')) return s;
   for (s++; *s >= '0' && *s <= '9'; s++) {}
-  while (*s == ' ' || *s == '\t') s++;
+  while (*s == ' ') s++;
   return s;
+}
+// 指令編號。印表機只跳過空格，後面要馬上是數字（strtol 會連 Tab 和正負號都接受）；看不懂回傳 -1
+static long code_num(const char *s, char **e) {
+  const char *p = s + 1; while (*p == ' ') p++;
+  if (!(*p >= '0' && *p <= '9')) { *e = const_cast<char *>(s + 1); return -1; }
+  return strtol(p, e, 10);
+}
+
+void plain_words(std::string &l) {
+  for (size_t p = 0; (p = l.find("M29", p + 1)) != std::string::npos;) if (!(l[p + 3] >= '0' && l[p + 3] <= '9')) l[p] = 'm';
+  for (size_t p = 0; (p = l.find("M110", p + 1)) != std::string::npos;) l[p] = 'm';
 }
 
 int serial_line(const char *s, std::string &out, std::string &why) {
-  while (*s == ' ' || *s == '\t') s++;
+  while (*s == ' ') s++;
   s = skip_number(s);                            // 自己會重新編號
   if (*s == 'N') { why = "有一行的行號看不懂：" + std::string(s, strnlen(s, 30)); return -1; }
   out = s;
-  char *e; const long code = strtol(s + 1, &e, 10);
-  const bool m = *s == 'M' && e != s + 1, text = m && (code == 117 || code == 118);
+  char *e; const long code = *s ? code_num(s, &e) : -1;
+  const bool m = *s == 'M' && code >= 0, show = m && (code == 117 || code == 118);
   // 沒修過的 Marlin 會把零件名稱裡的 C 當成「停止目前零件」。名稱已經記在這裡，不用送
   if (m && code == 486) { while (*e == ' ') e++; if (*e == 'A') return 0; }
-  if (!text) { const size_t p = out.find_first_of(";*"); if (p != std::string::npos) out.resize(p); }
-  else {
-    // 給人看的文字：印表機會把這些字元當成控制符號；傳檔時看到 M29 就會關檔
-    for (size_t i = 1; i < out.size(); i++) if (strchr("*()\\\";", out[i])) out[i] = '_';
-    for (const char *k : {"M29", "M110"}) for (size_t p; (p = out.find(k, 1)) != std::string::npos;) out[p] = 'm';
-    if (out.size() > 72) { size_t n = 72; while (n && ((unsigned char)out[n] & 0xC0) == 0x80) n--; out.resize(n); }
+  // 印表機收到之後會自己刪掉 \、( )（看它編譯時的設定），刪完可能拼出 M29 而提早關檔，接下來每一行都會真的執行。所以送出去的內容要是它不會再改的：
+  // 只用來顯示的文字（M117、M118）換掉這些字元。其他指令（包括 M0、M1：文字裡的 P、S 會變成等待時間）不替它猜哪些是註解（「G28 (只有; X) X」刪錯就變成全部歸零），有這些字元就不收
+  auto no = [&](const char *w) { why = w + out.substr(0, 30); return -1; };
+  auto tail = [&] { while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back(); };      // 只刪空白：行尾的退格在印表機會刪掉前一個字
+  tail();
+  if (out[0] == '(' && out.find(')') == out.size() - 1 && out.find('\b') == std::string::npos) return 0;      // 整行都是註解
+  if (!show) {
+    size_t p = out.find(';'); if (p != std::string::npos) { out.resize(p); tail(); }
+    p = out.find('*');                           // 原本的檢查碼。後面不是只有數字就不是檢查碼，不能切掉
+    if (p != std::string::npos) { if (out.find_first_not_of("0123456789", p + 1) != std::string::npos) return no("有一行含有不能經序列埠傳的字元："); out.resize(p); }
   }
-  while (!out.empty() && (unsigned char)out.back() <= ' ') out.pop_back();
-  for (auto &c : out) if (c == '\t') c = ' ';
+  if (show) {
+    for (auto &c : out) if (c == '\t') c = ' ';
+    if (out.find('\b') != std::string::npos) return no("有一行含有不能經序列埠傳的字元：");      // 退格可能刪到指令本身
+    for (size_t i = 1; i < out.size(); i++) if (strchr("*()\\\";", out[i]) || (unsigned char)out[i] < ' ' || out[i] == 0x7F) out[i] = '_';
+    if (out.size() > 72) { size_t n = 72; while (n && ((unsigned char)out[n] & 0xC0) == 0x80) n--; out.resize(n); }
+    plain_words(out);                            // 截短之後才改：「M290」可能剛好截成「M29」
+  }
+  else {
+    if (out[0] == '\t') return no("有一行指令前面有 Tab，印表機不會執行：");      // 去掉 Tab 就變成會執行
+    for (unsigned char c : out) if ((c < ' ' && c != '\t') || c == 0x7F || strchr("\\()", c)) return no("有一行含有不能經序列埠傳的字元：");
+    if (std::count(out.begin(), out.end(), '"') % 2) return no("有一行含有不能經序列埠傳的字元：");      // 分號在引號裡面：切掉會變成別的內容
+    std::string t = out; plain_words(t); if (t != out) return no("有一行裡的 M29 或 M110 會打斷傳檔：");      // 不能改：可能是檔名或印表機名稱
+  }
+  tail();
   if (out.empty()) return 0;
   // 這些指令在傳檔途中就會被印表機立刻執行，或會打斷傳檔
   if (m) for (const long bad : {28L, 29L, 108L, 110L, 112L, 410L, 524L, 876L}) if (code == bad) { why = fmtf("檔案裡有 M%ld，經序列埠傳檔時不能使用", code); return -1; }
+  if (out.find("M110") != std::string::npos) return no("有一行裡的 M29 或 M110 會打斷傳檔：");      // M1100 也會被當成重設行號
   if (out.size() > 72) { why = "有一行指令太長：" + out.substr(0, 30) + "…"; return -1; }
   return 1;
 }
@@ -85,6 +114,11 @@ uint32_t parse_duration(const char *s) {
 
 GcodeScanner::GcodeScanner(Sink sink) : sink_(std::move(sink)) { buf_.reserve(LINE_MAX_ + 1); }
 
+void GcodeScanner::budget(size_t room) {
+  // 三種資料加上存檔時的暫時複本，合起來不超過能用的一次最大記憶體
+  seg_max_ = std::min(seg_max_, room / 64); layer_max_ = std::min(layer_max_, room / 96); thumb_max_ = std::min(thumb_max_, room / 6);
+}
+
 bool GcodeScanner::out(size_t n) {
   if (!ok_) return false;
   if (!lines) m_.bytes += n;              // 內容在 write() 一開始就整塊交出去了，這裡只算位置
@@ -94,8 +128,11 @@ bool GcodeScanner::out(size_t n) {
 bool GcodeScanner::write(const char *d, size_t len) {
   if (!lines && ok_ && len) ok_ = sink_(d, len);
   size_t i = 0;
+  const char *const end = d + len, *lf = nullptr, *cr = nullptr;      // 下一個 LF、CR；用過才再找，不然只有一種換行的檔案每行都要重找到底
+  auto next = [&](const char *&p, char c) { if (!p || p < d + i) { p = (const char *)memchr(d + i, c, len - i); if (!p) p = end; } };
   while (i < len && ok_) {
-    const char *nl = (const char *)memchr(d + i, '\n', len - i);
+    next(lf, '\n'); next(cr, '\r');               // 印表機把單獨的 CR 也當成換行；CRLF 只會多出一個空行
+    const char *nl = std::min(lf, cr); if (nl == end) nl = nullptr;
     const size_t n = nl ? (size_t)(nl - (d + i)) : len - i;
     if (raw_line_) {                       // 超長的行（通常是設定註解）原樣轉送
       out(n + (nl ? 1 : 0));
@@ -105,8 +142,9 @@ bool GcodeScanner::write(const char *d, size_t len) {
       size_t k = buf_.find_first_not_of(" \t"); char c = k == std::string::npos ? 0 : buf_[k];      // 只有註解可以這麼長；第一個字可能還在這次收到的這一塊裡
       for (size_t j = 0; !c && j < n; j++) if (d[i + j] != ' ' && d[i + j] != '\t') c = d[i + j];
       if (lines && c != ';') { bad = "有一行指令太長"; return ok_ = false; }
-      out(buf_.size()); buf_.clear();
-      out(n + (nl ? 1 : 0));
+      const size_t all = buf_.size() + n;
+      if (c && c != ';') { buf_.append(d + i, LINE_MAX_ - buf_.size()); record(&buf_[0], buf_.size()); if (buf_.find_first_of(";(\b\\") != buf_.find(';')) odd_ = true; }      // 後面可能是很長的註解，前面的指令照樣會執行
+      out(all + (nl ? 1 : 0)); buf_.clear();
       raw_line_ = !nl;
     }
     else {
@@ -128,7 +166,7 @@ bool GcodeScanner::finish() {
   m_.from_comments = !m_.markers_native && !m_.objects.empty();
   if (m_.objects.size() > 32) m_.too_many = true;
   for (size_t i = 0; i < m_.objects.size(); i++) {
-    m_.objects[i].cancellable = i < 32 && m_.markers_native;
+    m_.objects[i].cancellable = i < 32 && m_.markers_native && !odd_;
     if (!sup_[i].any) continue;
     auto &h = m_.objects[i].hull;
     for (int k = 0; k < DIRS; k++) {
@@ -154,7 +192,9 @@ int GcodeScanner::intern(const std::string &key) {
 void GcodeScanner::set_obj(int idx) {
   if (idx == cur_) return;
   cur_ = idx;
-  if (m_.segs.size() < SEG_MAX) m_.segs.push_back({m_.bytes, (int8_t)idx});
+  if (seg_over_) return;
+  if (m_.segs.size() < seg_max_) m_.segs.push_back({m_.bytes, (int8_t)idx});
+  else { seg_over_ = true; std::vector<Seg>().swap(m_.segs); }      // 記不下：不顯示正在印哪一個，也不要顯示錯的
 }
 
 void GcodeScanner::flush_marker() {
@@ -166,12 +206,17 @@ void GcodeScanner::flush_marker() {
 bool GcodeScanner::line(char *s, size_t n, bool nl) {
   // 解析用的副本要以 NUL 結尾；std::string 的緩衝區本來就有
   const char *p = s;
+  while (*p == ' ') p++;
+  const char *const cmd = p;
   while (*p == ' ' || *p == '\t') p++;
   if (*p == ';') comment(p, n - (p - s));
-  else if (*p) { if (!gcode(p)) return false; }
+  else if (!record(s, n)) return false;
   if (lines) {
-    if (*p == ';' || !*p || !ok_) return ok_;
-    std::string t; const int k = serial_line(p, t, bad);
+    if (*p == ';' || !ok_) return ok_;
+    if (memchr(p, 0, n - (p - s))) { bad = "有一行含有不能經序列埠傳的字元：" + std::string(p, strnlen(p, 30)); return ok_ = false; }
+    if (!*p) return ok_;
+    std::string t; const int k = serial_line(cmd, t, bad);
+    if (k > 0 && skip_number(cmd) - s + t.size() > 95) { bad = "有一行指令太長：" + t.substr(0, 30) + "…"; return ok_ = false; }      // 前面的行號和空格太多，印表機本來就讀不完整
     if (k > 0) { ok_ = lines(t); m_.bytes += t.size() + 2; }       // 印表機每行寫成 CRLF
     else if (k < 0) ok_ = false;
     return ok_;
@@ -198,13 +243,15 @@ void GcodeScanner::comment(const char *s, size_t n) {
       if (!b64_.bad && tcur_.size() > 8 && !memcmp(tcur_.data(), "\x89PNG", 4) && tarea_ > tbest_) { m_.thumb.swap(tcur_); tbest_ = tarea_; }
       tcur_.clear(); tcur_.shrink_to_fit();
     }
-    else if (tcur_.size() + n <= THUMB_MAX) b64_.feed(s + 1, n - 1, tcur_);
+    else if (tcur_.size() + n <= thumb_max_) b64_.feed(s + 1, n - 1, tcur_);
     else b64_.bad = true;
     return;
   }
   const char *v;
   if (!strncmp(s, ";LAYER_CHANGE", 13)) {
-    if (m_.layers.size() < LAYER_MAX) m_.layers.push_back({m_.bytes, m_.layers.empty() ? 0 : m_.layers.back().z, last_rem_});
+    if (layer_over_) return;
+    if (m_.layers.size() < layer_max_) m_.layers.push_back({m_.bytes, m_.layers.empty() ? 0 : m_.layers.back().z, last_rem_});
+    else { layer_over_ = true; std::vector<LayerInfo>().swap(m_.layers); }      // 記不下：不顯示層數，也不要顯示錯的
     return;
   }
   if (!strncmp(s, ";Z:", 3)) { if (!m_.layers.empty()) m_.layers.back().z = strtof(s + 3, nullptr); return; }
@@ -266,32 +313,89 @@ struct Args {
   bool operator()(char L, float *to) const { const int i = L - 'A'; if (!(have >> i & 1)) return false; *to = v[i]; return true; }
 };
 
+// 印表機執行的不一定是看到的字：它會去掉 \、( )、退格前一個字，而且一行只收 95 個字。有這些情況又和零件標記有關的就不收
+bool GcodeScanner::record(char *s, size_t n) {
+  static constexpr size_t MAX = 95;
+  size_t end = 0; bool odd = false, name = false;      // name：確定只是零件名稱
+  for (; end < n && s[end] != ';'; end++) { const char c = s[end]; odd |= c == '\\' || c == '(' || c == '\b' || !c; }
+  auto args = [](const char *p) -> const char * {      // 是 M486 就回傳後面的內容
+    while (*p == ' ') p++;
+    if (*p == 'N') { for (p += p[1] == '+' || p[1] == '-' ? 2 : 1; *p >= '0' && *p <= '9'; p++) {} while (*p == ' ') p++; }
+    char *e; return *p == 'M' && code_num(p, &e) == 486 ? e : nullptr; };
+  auto label = [](const char *p) { while (*p == ' ') p++; return *p == 'A'; };
+  while (end && (s[end - 1] == ' ' || s[end - 1] == '\t')) end--;
+  if (odd || end > MAX) {
+    const char *raw = args(s); bool hit = raw; name = raw && label(raw);
+    for (int paren = 0; paren < 2; paren++) {
+      std::string t; bool in = false;
+      for (size_t i = 0; i < end && t.size() < MAX; i++) {
+        char c = s[i];
+        if (in) { in = c != ')'; continue; }
+        if (c == '\\') { if (++i >= end) break; c = s[i]; }
+        else if (c == '(' && paren) { in = true; continue; }
+        if (c == '\b') { if (!t.empty()) t.pop_back(); } else t += c;
+      }
+      const char *a = args(t.c_str()); hit |= a != nullptr; name &= a && label(a);
+    }
+    if (hit && !name) { bad = "零件標記的寫法會讓印表機停錯零件：" + std::string(s, strnlen(s, 30)); return ok_ = false; }
+  }
+  const char *p = s; while (*p == ' ') p++;
+  if (!*p || *p == '\t') return true;            // 前面有 Tab 的指令印表機不會執行
+  if (end <= MAX || name) { if (!gcode(p)) ok_ = false; return ok_; }
+  const char keep = s[MAX]; s[MAX] = 0; if (p < s + MAX && !gcode(p)) ok_ = false; s[MAX] = keep;
+  return ok_;
+}
+
+// 只認得標準寫法：「M486 A名稱」、「M486 S編號」、「M486 T數量」。其他寫法各家韌體的解讀不同，猜錯就會停錯零件
+bool GcodeScanner::object_cmd(const char *a, bool numbered) {
+  if (!m_.markers_native) {
+    m_.markers_native = true; has_pending_ = false;
+    // 先前從註解登記的零件要改用檔案自己的編號
+    m_.objects.clear(); sup_.clear(); ids_.clear(); m_.segs.clear(); cur_ = -1; eobj_ = -2;
+  }
+  std::string b(a); b.resize(std::min(b.find(';'), b.size()));
+  while (!b.empty() && (b.back() == ' ' || b.back() == '\t')) b.pop_back();
+  if (numbered) { const size_t p = b.rfind('*'); if (p != std::string::npos && p + 1 < b.size() && b.find_first_not_of("0123456789", p + 1) == std::string::npos) b.resize(p); }      // 檢查碼
+  const char *p = b.c_str(); while (*p == ' ') p++;
+  if (*p == 'A') { if (cur_ >= 0) m_.objects[cur_].name = pretty_object_name(trim(p + 1)); return true; }
+  uint32_t seen = 0; bool set = false; long v = 0;
+  for (;;) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) break;
+    const char c = *p; const char *q = p + 1; while (*q == ' ') q++;
+    char *e = nullptr; const bool num = (*q >= '0' && *q <= '9') || ((*q == '-' || *q == '+') && q[1] >= '0' && q[1] <= '9'); const long x = num ? strtol(q, &e, 10) : 0;
+    if (!strchr("STCPU", c) || (c != 'C' && c != 'T' && !num) || (seen >> (c - 'A') & 1)) break;
+    seen |= 1u << (c - 'A'); if (!num) e = const_cast<char *>(q);
+    if (*e && *e != ' ' && *e != '\t' && !strchr("STCPU", *e)) break;
+    if (c == 'S') { set = true; v = x; }
+    if (c != 'S' && c != 'T') odd_ = true;       // 檔案自己停止零件：畫面上的狀態會不對
+    p = e;
+  }
+  if (*p) {                                      // 後面還有看不懂的字：裡面的 C、P、S 會被印表機當成指令
+    odd_ = true;
+    if (strpbrk(p, "CPSTU")) { bad = "零件標記的寫法會讓印表機停錯零件：M486" + std::string(a, strnlen(a, 30)); return false; }
+  }
+  if (seen >> ('T' - 'A') & 1) set_obj(-1);      // T 會清掉目前的零件
+  if (set) {
+    if (v >= 32) m_.too_many = true;
+    const int i = v >= 0 && v < OBJ_MAX ? (int)v : -1;
+    while (i >= (int)m_.objects.size()) { m_.objects.push_back({"", {}, true}); sup_.emplace_back(); }
+    set_obj(i);
+  }
+  return true;
+}
+
 bool GcodeScanner::gcode(const char *s) {
-  s = skip_number(s);
+  const bool numbered = *s == 'N';
+  if (*s == 'N' && (s[1] == '+' || s[1] == '-')) { for (s += 2; *s >= '0' && *s <= '9'; s++) {} while (*s == ' ') s++; }      // 印表機也接受有正負號的行號
+  else s = skip_number(s);
   const char L = *s;
-  if (L != 'G' && L != 'M') return true;
-  char *e; const long code = strtol(s + 1, &e, 10);
-  if (e == s + 1) return true;
+  char *e; const long code = L == 'G' || L == 'M' ? code_num(s, &e) : -1;
+  if (code < 0) { if (strstr(s, "486")) odd_ = true; return true; }      // 例如「(註解) M486 S1」
   const char *a = e;
   float v;
   if (L == 'M') {
-    if (code == 486) {
-      while (*a == ' ') a++;
-      if (!m_.markers_native) {
-        m_.markers_native = true; has_pending_ = false;
-        // 先前從註解登記的零件要改用檔案自己的編號
-        m_.objects.clear(); sup_.clear(); ids_.clear(); m_.segs.clear(); cur_ = -1;
-      }
-      if (*a == 'A') {
-        if (cur_ >= 0) m_.objects[cur_].name = pretty_object_name(trim(a + 1));
-      }
-      else if (Args(a)('S', &v)) {
-        int i = v >= 0 && v < OBJ_MAX ? (int)v : -1;
-        if (v >= 32) m_.too_many = true;
-        while (i >= (int)m_.objects.size()) { m_.objects.push_back({"", {}, true}); sup_.emplace_back(); }
-        set_obj(i < 0 ? -1 : i);
-      }
-    }
+    if (code == 486) return object_cmd(a, numbered);
     else if (code == 82) abs_e_ = true;
     else if (code == 83) abs_e_ = false;
     else if (code == 73 && Args(a)('R', &v) && v >= 0 && v < 60000) {
@@ -360,7 +464,8 @@ void GcodeScanner::motion(const Args &a, int g) {
         for (int k = 1; k < 8; k++) extend(cx + r * cosf(a0 + sw * k / 8), cy + r * sinf(a0 + sw * k / 8));
       }
     }
-    extend(x_, y_); extend(nx, ny);
+    if (eobj_ != cur_ || ex_ != x_ || ey_ != y_) extend(x_, y_);
+    extend(nx, ny); ex_ = nx; ey_ = ny; eobj_ = cur_;
     m_.max_z = std::max(m_.max_z, nz);
   }
   x_ = nx; y_ = ny; z_ = nz;

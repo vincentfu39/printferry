@@ -24,6 +24,10 @@ cp ../printferry/firmware/pandore/* Marlin/
 pio run -e MM_PANDORE_USB_SD
 ```
 Install [PlatformIO](https://platformio.org/) first. During the build, `config.ini` overrides options with the same name in the two `Configuration` files, so look there first when changing settings.
+
+> [!IMPORTANT]
+> **Updating clears the settings stored in the printer**, because the PANDORE example now measures 4 × 4 points instead of 3 × 3. Send `M503` first and save the answer. After flashing, enter your steps, PID values and Z offset again, save with `M500`, then calibrate the nozzle height and run automatic levelling before you print. PrintFerry's own backup doesn't include these values.
+
 Before flashing, check that the voltage, travel, motor directions and temperature sensors match your printer.
 
 - `MM_PANDORE_USB_SD`: for enhanced mode, the SD card can be written over USB.
@@ -33,11 +37,13 @@ Before flashing, check that the voltage, travel, motor directions and temperatur
 
 | Area | Change | Main files in `Marlin/src/` |
 |---|---|---|
-| PrintFerry commands | Adds `M7992`–`M7999`, which check the printer's state before acting: start a file only if its size matches, run a command only for the right print, report status, calibrate the bed, halt safely before a power cut | `feature/xlb_link.*`, `gcode/gcode.*` |
+| PrintFerry commands | Adds `M7991`–`M7999`, which check the printer's state before acting: start a file only if its size matches, run a command only for the right print, report status, calibrate the bed, halt safely before a power cut | `feature/xlb_link.*`, `gcode/gcode.*` |
 | Sharing the SD card | Only one side can use the card at a time. `M22 H` hands it to the ESP32, `M21 H` takes it back. Refused during a print | `HAL/STM32/sd/msc_sd.*`, `sd/cardreader.*`, `gcode/sd/M21_M22.cpp` |
+| Damaged lines | Lines from PrintFerry carry a checksum. When a loose cable joins two half lines, the result is ignored | `feature/xlb_frame.h`, `feature/e_parser.*`, `gcode/queue.cpp` |
 | Stop, pause, filament change | A stop or answer can be tied to one print or question, so a late one can't hit the next | `feature/e_parser.*`, `feature/pause.*`, `feature/host_actions.*`, `gcode/sd/M524.cpp`, `gcode/host/M876.cpp` |
 | Power-loss resume | Refuses to resume when the file has changed | `feature/powerloss.*`, `sd/SdBaseFile.*` |
-| Fixes | Checks that settings were really stored, `M486` ignores part numbers it can't handle, emergency stop during PID tuning | `module/settings.*`, `gcode/feature/cancel/M486.cpp`, `module/temperature.cpp` |
+| Fixes | Turns bed levelling back on after power-on when there is a stored mesh (bilinear levelling, only with `XLB_LINK`), leaves the active grid alone while checking stored settings. Checks that settings were really stored, `M486` ignores part numbers it can't handle, emergency stop during PID tuning | `module/settings.*`, `gcode/feature/cancel/M486.cpp`, `module/temperature.cpp` |
+| Saving settings on STM32 boards that keep them in the chip's flash | If power is lost while saving, the previous settings are used instead of the defaults. Exceptions: about every 32nd save the storage is erased first (about a second), and power lost at that moment clears the settings. Power lost exactly while the last 4 bytes are written can, very rarely, have the same result. Calibrate again in that case | `HAL/STM32/eeprom/eeprom_flash.cpp` |
 | PANDORE only | Pins, board variant, build environments | `pins/stm32f4/pins_MM_PANDORE.h`, `ini/stm32f4.ini`, `buildroot/…/MARLIN_MM_PANDORE` |
 | Display | Traditional Chinese text and a different order in the main menu. **The menu order changes on every board** | `lcd/` |
 
@@ -80,6 +86,7 @@ Remove the `//` in front of each option, and add the `XLB_LINK` line yourself:
 #define SDSUPPORT
 #define EEPROM_SETTINGS
 #define AUTO_BED_LEVELING_BILINEAR     // plus the settings for your bed probe
+#define RESTORE_LEVELING_AFTER_G28     // keeps levelling on after homing
 #define NOZZLE_PARK_FEATURE
 
 // Configuration_adv.h
@@ -104,7 +111,7 @@ If one of the required options is missing, the build stops and names it, for exa
 pio run -e STM32F407VG_btt_USB        # replace with your board's environment
 ```
 1. Follow your board's instructions to flash it, then [reset the stored settings](../README.md#5-afterwards).
-2. Connect a computer to the printer's USB port and open a serial terminal. PrintFerry's own Control page blocks these commands. Send `M7999 T1`. An answer starting with `XLB t=1 v=2` means the patch is active.
+2. Connect a computer to the printer's USB port and open a serial terminal. PrintFerry's own Control page blocks these commands. Send `M7999 T1`. An answer starting with `XLB t=1 v=3` means the patch is active. `v=2` means it is the patch from PrintFerry 0.5.0: it still works, but update it when you can, because a loose cable could turn half of a stop command into a stop of the next print. **Update the ESP32 first:** PrintFerry 0.5.0 can't talk to a printer with `v=3`.
 3. Send `M22 H`. The SD card should appear as a USB drive. Eject it on the computer, then send `M21 H`. The printer should be able to read the card again.
 4. Connect PrintFerry. Settings → Printer should show enhanced mode.
 5. Do the whole [first hardware test](../README.md#first-hardware-test), especially the SD card transfer test.

@@ -23,3 +23,13 @@ int main() {
 C
 } > $O/m108.cpp
 clang++ -std=c++17 -o $O/m108 $O/m108.cpp && $O/m108
+[ $? = 0 ] || exit 1
+# M486 A名稱：名稱前面有空格或 Tab 都一樣，裡面的 C、P、S 不能當成指令
+S=$(sed -n "/const char \*arg = parser.command_ptr + 1;/,/if (\*arg == 'A') return;/p" "$(dirname "$Q")/feature/cancel/M486.cpp"); [ -n "$S" ] || { echo "FAIL 取不到 M486.cpp 的內容"; exit 1; }
+{ echo '#include <cstdio>
+#define NUMERIC(c) ((c) >= 48 && (c) <= 57)
+struct { const char *command_ptr; } parser; static bool run; static void f() { run = false;'; echo "$S"; echo 'run = true; }
+int main() { const struct { const char *c; bool run; } t[] = {{"M486 ACube", false}, {"M486ACube", false}, {"M486\tACube", false}, {"M486 \t AP0-cap", false}, {"M486 S1", true}, {"M486\tS1", true}, {"M486 T2", true}, {"M486 P0", true}};
+  int bad = 0; for (auto &x : t) { parser.command_ptr = x.c; f(); if (run != x.run) { bad++; printf("FAIL %s\n", x.c); } }
+  printf("%d checks, %d failed\n", (int)(sizeof t / sizeof *t), bad); return bad != 0; }'; } > $O/m486.cpp
+clang++ -std=c++17 -o $O/m486 $O/m486.cpp && $O/m486

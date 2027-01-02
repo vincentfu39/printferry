@@ -50,13 +50,13 @@ public:
   GcodeMeta &meta() { return m_; }
   // 經序列埠寫檔時用：不送註解，一行一行交出去，位置以印表機卡片裡的檔案為準
   std::function<bool(const std::string &)> lines;
+  void budget(size_t room);                     // 記憶體少的板子：零件圖的資料放不下就不要，傳檔照常
   std::string bad;                              // 不能經序列埠傳的原因
 
 private:
   static constexpr size_t LINE_MAX_ = 512;
-  static constexpr size_t THUMB_MAX = 96 * 1024;
   static constexpr int OBJ_MAX = 64, DIRS = 16;
-  static constexpr size_t LAYER_MAX = 6000, SEG_MAX = 40000;
+  size_t thumb_max_ = 96 * 1024, layer_max_ = 6000, seg_max_ = 40000; bool seg_over_ = false, layer_over_ = false;
 
   struct Support { float d[DIRS]; Pt p[DIRS]; bool any = false; };
 
@@ -64,6 +64,8 @@ private:
   bool line(char *s, size_t n, bool nl);
   void comment(const char *s, size_t n);
   bool gcode(const char *s);
+  bool record(char *s, size_t n);                     // 印表機會執行的那一行
+  bool object_cmd(const char *a, bool numbered);      // M486
   void motion(const Args &a, int g);
   void extend(float x, float y);
   void set_obj(int idx);
@@ -73,13 +75,14 @@ private:
   Sink sink_;
   GcodeMeta m_;
   std::string buf_;
-  bool raw_line_ = false, ok_ = true;
+  bool raw_line_ = false, ok_ = true, odd_ = false;      // odd_：有看不懂的零件標記，不知道印表機現在算在哪個零件上，不讓人單獨停止
   std::vector<Support> sup_;
   std::map<std::string, int> ids_;
   int cur_ = -1, pending_ = 0;
   bool has_pending_ = false, in_wipe_ = false;
   bool abs_xyz_ = true, abs_e_ = true;
   float x_ = 0, y_ = 0, z_ = 0, e_ = 0;
+  float ex_ = 0, ey_ = 0; int eobj_ = -2;        // 上一段擠出的終點和零件；接著畫就不用再算一次起點
   uint16_t last_rem_ = 0xFFFF;
   std::vector<uint8_t> tcur_; Base64 b64_; bool in_thumb_ = false; uint32_t tarea_ = 0, tbest_ = 0;
 };
@@ -87,6 +90,7 @@ private:
 std::string pretty_object_name(const std::string &raw);
 // 整理成可以經序列埠傳的一行。回傳 0 不用送、1 可以送、-1 不能送（why 說明）
 int serial_line(const char *s, std::string &out, std::string &why);
+void plain_words(std::string &l);      // 一般 Marlin 在整行裡找 M29（關檔）和 M110（重設行號），不管是不是給人看的文字：不在開頭的改成小寫
 uint32_t parse_duration(const char *s);   // "1d 2h 3m 4s"
 
 } // namespace xlb

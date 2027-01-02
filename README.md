@@ -61,6 +61,7 @@ PrintFerry detects the printer's firmware by itself. There is nothing to configu
 | Preheat, move, auto levelling, PID | ✅ | ✅ |
 | Notifications, Home Assistant | ✅ | ✅ |
 | Calibration wizard (input shaping, linear advance) | ✅ if the firmware has them | ✅ |
+| Bed height map, custom buttons and materials | ✅ | ✅ |
 | Filament spools, print queue, cost, maintenance reminders | ✅ | ✅ |
 | Time-lapse (needs a computer or Home Assistant) | ✅ | ✅ |
 | Power off after printing | ❌ can't be done safely | ✅ |
@@ -99,7 +100,7 @@ You don't have to use an ESP32-S3, but **only the S2 and S3 can connect to the p
 The ESP32-C6 is not done yet, the P4 has no WiFi of its own, and the ESP8266 is not supported.
 
 Supported USB chips on the printer: CH340/CH341, CP210x, FTDI, and native USB (common on STM32 boards).
-PrintFerry never touches DTR/RTS when it reconnects, because those lines can reset the printer in the middle of a print.
+On boards with a separate USB chip, PrintFerry never touches DTR/RTS when it reconnects, because those lines can reset the printer in the middle of a print. Native USB boards only answer after DTR is set, so PrintFerry sets it for the known ones (USB vendor 0483, 1EAF, 1D50 or 2E8A). There it isn't wired to reset.
 
 ## Wiring
 
@@ -222,7 +223,7 @@ For enhanced mode, also read the [printer firmware notes](firmware/README.md).
 1. Connect your phone to the WiFi hotspot `PrintFerry-XXXX`. The setup page opens by itself; if not, go to `http://192.168.4.1`.
 2. Choose your **2.4 GHz** WiFi and an admin password. The hotspot has no password, so do this at home. It switches off when you are done.
 3. Connect your phone to your home WiFi again and open `http://printferry.local`.
-4. The page follows your browser's language. You can choose English or Traditional Chinese under Settings → Language. Phone notifications and Home Assistant use the same setting.
+4. The page follows your browser's language. You can choose English or Traditional Chinese under Settings → General. Phone notifications and Home Assistant use the same setting.
 5. Check the bed size, temperature limits and baud rate under Settings → Printer.
 6. In OrcaSlicer, press the WiFi icon next to the printer, choose `OctoPrint` as the type, enter the IP and API key from the Settings page and press Test.
 
@@ -243,6 +244,13 @@ Tap the failed part on the bed picture, then Stop parts. The rest keep printing.
 - Upload from OrcaSlicer or the PrintFerry page, otherwise there is no part picture.
 - Marlin supports up to 32 parts. The 33rd and later can't be stopped one by one.
 - In standard mode the printer doesn't report which parts are stopped, so check that it really skips them.
+- Files uploaded with 0.5.0 or older must be uploaded again before you can stop single parts.
+
+In standard mode, if the printer is parked and waiting for someone (for example during a filament change), PrintFerry sends Stop but can't tell whether it arrived. When it has stopped, PrintFerry asks before it talks to the printer again. Pressing Continue on the printer may heat, push out filament or carry on printing first, so keep your hands away from the nozzle. If the printer's screen offers Stop print, use that, and check that it really stopped. If it is urgent, use Emergency stop.
+
+If the connection breaks right after a stop command in standard mode, the printer may be holding half of it. Regular Marlin can't be told to forget it, and the next thing sent could stop a different print. PrintFerry then sends nothing until the printer restarts or you choose **Connect to the printer** on the web page. Printing continues in the meantime. The same question can appear after an ordinary Stop if the printer didn't react right away, for example while it was heating. Once it has stopped, just choose **Connect to the printer**.
+
+Regular Marlin has no print IDs either. If PrintFerry hears nothing from the printer for a few seconds, somebody may have started a different print meanwhile. Pause, Resume and Stop stay off until the progress shows that it is still the same print. If the printer is parked and waiting, press Continue on its own screen. Emergency stop always works.
 
 ### Calibration
 Auto levelling, PID, linear advance and input shaping are on the Calibrate page. They only work if the firmware includes them.
@@ -254,10 +262,31 @@ Auto levelling, PID, linear advance and input shaping are on the Calibrate page.
 - The bed must be at least 90 × 90 mm, with the origin at the front left. If the printer doesn't report its bed size, enter it under Settings → Printer first.
 - `PFSHAPER.GCO`, `PFADVANC.GCO` and `PFSDTEST.GCO` on the card are PrintFerry's own test files. They are deleted after use.
 
+**Bed map:** press Show bed map to see how high each measured point is compared with the average, where the highest and lowest points are, and whether the printer uses the data. It works with bilinear and mesh levelling, not with UBL.
+<img src="docs/images/mesh.png" width="420" alt="Bed height map">
+
+> [!IMPORTANT]
+> Regular Marlin usually turns levelling off when it homes or restarts. In standard mode, add `M420 S1` after `G28` to the start G-code of your slicer. The enhanced firmware turns it on after power-on and keeps it on after homing, as long as `RESTORE_LEVELING_AFTER_G28` is on (it is in the PANDORE example).
+
 Enhanced mode adds guided nozzle height and bed knob levelling:
 - **You must be next to the printer.** If the nozzle is about to hit the bed, press Emergency stop or cut the power.
 - It saves only when everything succeeded. If it fails, you leave, or somebody uses the printer's screen, the old settings stay.
 - After 13 minutes without action it ends by itself without moving the nozzle.
+
+### Custom buttons and materials
+Under Settings → Custom, turn up to 12 lines of G-code into a button on the Control page, for example to push the bed forward. You can also change the temperatures of the materials or add your own.
+- Each line waits until the printer has accepted the one before it. If a line fails, the rest is not sent. Moves are queued, so add `M400` where a line has to wait for a move to finish.
+- After `G91` or `M83`, PrintFerry switches back to absolute positioning. Everything else stays as your lines left it, including heaters.
+- Heating commands must look like `M104 S200` and stay within your temperature limits.
+- While printing, only buttons work whose commands don't move anything or change the progress, such as `M104` and `M220`, and only with sensible values. Commands that PrintFerry manages itself, such as `M22` and `M112`, can't be used.
+- The printer really does what the lines say. Stay next to it the first time.
+- **Don't start a print on the printer's screen while a button is running.** The enhanced firmware refuses the remaining lines. Regular Marlin can't rule out that one still gets through. Either way, the printer may stay in relative positioning after `G91`; slicers normally reset this at the start of a file.
+
+### Appearance
+Settings → General has light and dark colours, and lets you hide the temperature chart, camera or cost on the Print page. This is saved in each browser. With two boards at home, give each its own address name under Settings → Network.
+
+### Backup and diagnostic report
+Settings → System saves settings, buttons, materials and spools to a file and loads them again. The file has no passwords, WiFi or API key, but it does contain your notification topic and the plug and camera URLs, so keep it private. It doesn't contain what is stored in the printer itself, such as the Z offset and PID values. The diagnostic report is meant for asking others for help. It has no passwords or WiFi name, and hides URLs and file names it recognises. Look through it before you share it. The History page can be downloaded as a CSV file.
 
 ### Print queue
 Line up files and print them one after another.
@@ -273,15 +302,15 @@ Add each spool under History → Filament with its net weight, material, colour 
 - Amounts come from the slicer's estimate, not a scale.
 
 ### Print cost
-Enter the price of each spool, and the average power and electricity price under Settings → Print cost. PrintFerry then shows an estimate before and during a print and keeps the cost of each print in the history.
+Enter the price of each spool, and the average power and electricity price under Settings → Printer → Print cost. PrintFerry then shows an estimate before and during a print and keeps the cost of each print in the history.
 
 ### Maintenance reminders
-Reminders to oil the rods, check the belts and check the nozzle, based on hours of printing. Set the intervals under Settings → Maintenance reminders and press Done on the History page after each job. They also arrive as phone notifications if those are on.
+Reminders to oil the rods, check the belts and check the nozzle, based on hours of printing. Set the intervals under Settings → Printer → Maintenance reminders and press Done on the History page after each job. They also arrive as phone notifications if those are on.
 
 ### Power off after printing
 **Enhanced mode only.** Regular Marlin can't guarantee that nobody starts a print on its screen just before the power is cut.
 
-If the printer is on a smart plug, enter the URL that turns it off under Settings → Power off after printing. Shelly, Tasmota and Home Assistant webhooks work.
+If the printer is on a smart plug, enter the URL that turns it off under Settings → Printer → Power off after printing. Shelly, Tasmota and Home Assistant webhooks work.
 - It only happens after a **completed** print, once the nozzle is below 50° and nobody has used the printer for 5 minutes. It never happens after a stopped or failed print.
 - The page shows a countdown with a button to keep the power on.
 - **The URL must cut the power at once**, without a delay set in the plug. PrintFerry first checks that the plug is reachable. Then the printer itself checks that it is idle and cool, and halts in the same step, so no print can start before the power goes off.
@@ -289,9 +318,9 @@ If the printer is on a smart plug, enter the URL that turns it off under Setting
 - The cooling fans lose power too, which is why it waits for the nozzle. Watch it the first time.
 
 ### Phone notifications
-Get a message when the first layer is done, a print finishes or fails, filament runs out or the printer halts. Off by default.
+Get a message when the first layer is done, a print finishes or fails, filament runs out or the printer halts. Off by default. You can turn off the messages for finished prints, failed prints and maintenance; the ones that need you always arrive.
 1. Install the free [ntfy](https://ntfy.sh) app.
-2. Turn on Settings → Phone notifications and save. This creates a topic name that can't be guessed.
+2. Turn on Settings → Alerts and save. This creates a topic name that can't be guessed.
 3. Press + in the app, subscribe to that topic, then press Send a test.
 
 Messages go through ntfy.sh, or your own server, and include file names. Anyone who knows the topic can read them, so keep it private.
@@ -299,10 +328,10 @@ Messages go through ntfy.sh, or your own server, and include file names. Anyone 
 **Photos:** PrintFerry can attach a camera picture after the first layer and at the end. Enter the snapshot URL of your camera (it must return a JPEG; on an ESP32-CAM usually `http://IP/capture`) and tick the box. The picture goes through the same server and shows whatever the camera sees. ntfy.sh keeps it for about 3 hours. If the photo fails, you still get the text.
 
 ### Home Assistant
-Install the Mosquitto broker and the MQTT integration in Home Assistant, then enter the address and account under Settings → Home Assistant. Sensors for temperatures and progress, and buttons for pause, resume and stop, appear by themselves.
+Install the Mosquitto broker and the MQTT integration in Home Assistant, then enter the address and account under Settings → Network → Home Assistant. Sensors for temperatures and progress, and buttons for pause, resume and stop, appear by themselves.
 
 ### Camera
-Settings → Camera URL accepts the MJPEG or image URL of an ESP32-CAM or network camera. The camera is a separate device; PrintFerry only shows its picture.
+Settings → General → Camera URL accepts the MJPEG or image URL of an ESP32-CAM or network camera. The camera is a separate device; PrintFerry only shows its picture.
 
 ### Time-lapse
 The board has no room for hundreds of photos, so another device saves them: a computer that stays on, or Home Assistant. Both take one photo per layer and need a camera URL that returns a single picture. If that device stops, only the photos stop; the print goes on. The print head is not parked for the photo, so it shows up in different places.
@@ -321,7 +350,7 @@ automation:
     triggers:
       - trigger: state
         entity_id: sensor.printer_layer       # the Layer sensor of PrintFerry
-    conditions: "{{ trigger.to_state.state | int(0) > 0 }}"
+    conditions: "{{ trigger.to_state.state.split('/')[0] | int(0) > 0 }}"
     actions:
       - action: camera.snapshot
         target:
@@ -333,7 +362,7 @@ automation:
 ### Filament change and power-loss resume (enhanced mode)
 - When you press Change filament or the filament runs out, the page guides you step by step. The nozzle cools down after 45 seconds, so press Heat the nozzle before inserting filament.
 - Power-loss resume is off by default. Before resuming, the printer checks the file's size, date and 32 places in its content, not the whole file, so don't change files on the card after a power failure.
-- You can ignore a file named `XLBOLD.BAK`. It is the old version of a file being replaced. After an interruption, the next upload sorts it out.
+- In enhanced mode, PrintFerry uses three names in the card's root folder: `XLBUP.TMP` (the upload in progress), `XLBOLD.BAK` (the old version of a file being replaced) and `XLBOLD.TXT` (which file that was). After an interruption, the next upload restores the old version and clears them. Don't give your own files these names, because they would be deleted.
 
 ## First hardware test
 
@@ -343,7 +372,7 @@ Use an unimportant SD card, go in order and **stop at the first step that goes w
 1. Connect without printing. The page shows temperatures, and Settings → Printer shows the right mode.
 2. Set the nozzle to 50° and the bed to 40°. Check that they heat up, then turn the heaters off.
 3. With the printer idle, unplug and replug the ESP32 three times. The printer must not restart.
-4. Upload a small file with Upload only. Put the card in a computer and check that the file is complete.
+4. In enhanced mode, first run Settings → Printer → SD card transfer test. It writes 4 MB and reads it back. **If the content differs, don't upload over WiFi.** Then, in either mode, upload a small file with Upload only. Put the card in a computer and check that the file is complete.
 5. Cut the ESP32's power during an upload. The printer must not start printing. After reconnecting, a new upload must work.
 6. **Print a small cube and unplug the ESP32 halfway.** The printer must keep printing, and the page must pick the print up again after you plug it back in.
 7. Try pause, resume, stop and emergency stop. Also press stop while paused and make sure it doesn't start printing again.
@@ -351,8 +380,8 @@ Use an unimportant SD card, go in order and **stop at the first step that goes w
 
 **Enhanced mode only**
 
-9. Settings → SD card transfer test writes 4 MB and reads it back. **If the content differs, don't upload over WiFi.**
-10. During an upload, eject the SD card on the printer's screen. The upload must fail and leave no partial file.
+9. During an upload, try to attach the SD card from the printer's screen. The printer must refuse, and the upload must finish with the right content.
+10. With a card you can afford to lose, cut the ESP32's power during an upload. Afterwards you must be able to attach the card again from the printer's screen, and there must be no half-written file under the name you uploaded.
 11. With the nozzle well above the bed, press Raise 0.05 a few times and check the direction before trying Lower.
 12. In the nozzle height calibration, go down 1 mm and stop. Check that the nozzle really moved down 1 mm before going on.
 13. Do one complete filament change.
@@ -365,6 +394,8 @@ Use an unimportant SD card, go in order and **stop at the first step that goes w
 
 17. Photos: with Send a test, check that a photo arrives.
 18. Queue: add two small files. After the first one, make sure nothing starts until you press the button.
+19. Custom button: before using it, try it once with your hand on the power switch.
+20. Levelling: turn the printer off and on, print a first layer and check that the bed map says it is in use.
 
 ## Troubleshooting
 
@@ -375,16 +406,16 @@ Check that you used the USB/OTG port and not the power port, that the cable carr
 That is the serial port's limit. Raise the baud rate to 250000 in both the firmware and the web page, or turn on Arc fitting in the slicer (the firmware needs `ARC_SUPPORT`) for smaller files. For a big difference you need enhanced mode.
 
 **A file is refused because of a command that can't be used**
-Standard mode refuses files containing `M28`, `M29`, `M112`, `M524` and similar commands, because the printer would run them during the upload. Check the start and end G-code in your slicer.
+Standard mode refuses files containing `M28`, `M29`, `M112`, `M524` and similar commands, because the printer would run them during the upload. Check the start and end G-code in your slicer. Nothing else may send commands to the printer during the upload; disconnect OctoPrint or a computer first.
 
 **The page says a file is still open on the printer**
 The ESP32 restarted and can't tell whether a print is paused. Look at the printer. If a print is paused, resume or stop it on the printer's screen. If not, press Nothing is printing.
 
 **The Files page says a file is unfinished or left over**
-In standard mode, PrintFerry doesn't delete files by itself, because regular Marlin would do so even if a print had just been started on its screen. Press Delete, or upload another file and the unfinished one is removed first. Until then, don't print that file from the printer's screen.
+In standard mode, PrintFerry doesn't delete files by itself, because regular Marlin would do so even if a print had just been started on its screen. Uploading another file doesn't remove it either. Press Delete to remove it. Until then, don't print that file from the printer's screen.
 
 **Can I connect OctoPrint or a computer at the same time?**
-Not recommended. Two hosts sending commands confuse each other.
+Not recommended. Two hosts sending commands confuse each other. Never do it while PrintFerry is uploading in standard mode: if the other host closes the file, the printer runs the lines that are still arriving, so it can heat up and move right away. Disconnect the other host first.
 
 ## Limits and safety
 

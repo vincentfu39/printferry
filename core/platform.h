@@ -26,9 +26,13 @@ struct Platform {
   virtual std::string net_json() = 0;            // {"mode":"ap|sta","ssid":..,"ip":..,"rssi":..}
   virtual std::string scan_json() = 0;           // [{"ssid":..,"rssi":..,"lock":true}]
   virtual std::string sys_json() = 0;            // {"version":..,"heap":..,"uptime":..}
+  virtual size_t room() { return SIZE_MAX; }     // 現在最多能一次要到多大的記憶體
   virtual bool in_setup_ap() = 0;
   virtual void settings_changed(bool network) = 0;
   virtual bool link_settled() { return true; }   // false：新的鮑率還沒套用，現在傳檔會斷在中間
+  // 送停止之類的指令之前先記下，印表機回答了才清掉；斷電也不能忘。寫不進去也要馬上回來，不能擋住緊急停止
+  virtual bool cut() { return false; }           // 開機時的記號。讀不到、不見了也要算有
+  virtual bool cut(bool) { return true; }        // true：確定存好了
   virtual void restart() = 0;                    // 稍後重開
   // 把通知送到手機（ntfy 格式的 JSON）。會等網路，只能在背景工作呼叫
   enum class Push { Ok, Retry, Rejected };

@@ -24,15 +24,18 @@ static Printer *s_pr; static App *s_app;
 static std::atomic<uint32_t> s_beat_pr{0}, s_beat_app{0};
 
 static void printer_task(void *) { for (;;) { s_pr->step(); s_beat_pr++; s_pr->wait_activity(50); } }
-static void app_task(void *) { for (;;) { s_app->tick(); s_beat_app++; vTaskDelay(pdMS_TO_TICKS(500)); } }
-static void ha_task(void *) { for (;;) { ha_tick(*s_app, s_plat.ha_dirty.exchange(false)); vTaskDelay(pdMS_TO_TICKS(1000)); } }
+// 記憶體一時不夠：這一輪不做，下一輪再試，不要整塊板子重開。做完才算有進展，更新後一直失敗才會退回舊版
+static void app_task(void *) { for (;;) { try { s_app->tick(); s_beat_app++; } catch (const std::exception &e) { ESP_LOGW("app", "%s", e.what()); } vTaskDelay(pdMS_TO_TICKS(500)); } }
+static void ha_task(void *) { for (;;) { try { ha_tick(*s_app, s_plat.ha_dirty.exchange(false)); } catch (const std::exception &e) { s_plat.ha_dirty = true; ESP_LOGW("ha", "%s", e.what()); } vTaskDelay(pdMS_TO_TICKS(1000)); } }
 
 static void notify_task(void *) { for (;;) { try { s_app->notify_tick(); } catch (const std::exception &e) { ESP_LOGW("push", "%s", e.what()); } vTaskDelay(pdMS_TO_TICKS(1000)); } }
 
 extern "C" void app_main() {
-  if (nvs_flash_init() != ESP_OK) { nvs_flash_erase(); ESP_ERROR_CHECK(nvs_flash_init()); }
+  const bool erased = nvs_flash_init() != ESP_OK; if (erased) { nvs_flash_erase(); ESP_ERROR_CHECK(nvs_flash_init()); }
   ESP_ERROR_CHECK(esp_event_loop_create_default());
-  bool ok = fs_mount();                 // 所有必要功能都正常，才會確認這個版本可用
+  cut_begin(erased);
+  const bool fs = fs_mount();
+  bool ok = fs;                 // 所有必要功能都正常，才會確認這個版本可用
   if (!ok) ESP_LOGE("main", "內部儲存空間無法使用，設定不會保存");
 
   s_pr = new Printer(link_send, [] { return s_plat.ms(); });
@@ -69,7 +72,7 @@ extern "C" void app_main() {
     if (held >= 80 && (checking || s_app->maint_begin(why, true))) {      // 按住 BOOT 8 秒：清除設定（不影響印表機與列印）。正在傳檔就等它結束
       ESP_LOGW("main", "清除設定");
       if (!s_app->flush_now()) ESP_LOGE("main", "有些列印紀錄沒有存成功");
-      ::unlink("/fs/settings.json");
+      if (fs) ::unlink("/fs/settings.json"); else fs_format();      // 儲存空間壞了打不開：使用者要求清除，才重新格式化
       esp_restart();
     }
   }

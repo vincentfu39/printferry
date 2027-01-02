@@ -64,7 +64,7 @@ static void announce(const Settings &s) {
 static std::string state(App &a) {
   const PState s = a.pr.state(); const JobInfo j = a.job();
   const bool E = a.en(); auto L = [&](const char *zh, const char *en) { return E ? en : zh; };
-  const char *st = !s.connected ? L("未連線", "Offline") : s.halted && a.off_waiting() ? L("等插座斷電", "Waiting for power off") : s.halted ? L("緊急停止", "Emergency stop") : !s.ready ? L("連線中", "Connecting") : a.uploading() ? L("傳檔中", "Uploading") : s.fil != Fil::None && s.job == Job::Paused ? (s.runout ? L("線材用完", "Out of filament") : L("換線中", "Changing filament")) : s.job == Job::Printing ? L("列印中", "Printing") : s.job == Job::Paused ? L("已暫停", "Paused") : L("待機", "Idle");
+  const char *st = !s.connected ? L("未連線", "Offline") : s.halted && a.off_waiting() ? L("等插座斷電", "Waiting for power off") : s.halted || s.panic ? L("緊急停止", "Emergency stop") : !s.ready ? L("連線中", "Connecting") : a.uploading() ? L("傳檔中", "Uploading") : s.fil != Fil::None && s.job == Job::Paused ? (s.runout ? L("線材用完", "Out of filament") : L("換線中", "Changing filament")) : s.job == Job::Printing ? L("列印中", "Printing") : s.job == Job::Paused ? L("已暫停", "Paused") : L("待機", "Idle");
   const int layer = j.active ? a.job_layer(j, s) + 1 : 0, rem = j.active ? a.job_remaining_min(j, s) : -1;
   bool push; const std::string todo = a.attention(s, push);
   return "{\"last\":" + jstr(a.last_result()) + ",\"todo\":" + jstr(todo.empty() ? L("沒有", "None") : todo) + ",\"attention\":" + (todo.empty() ? "false" : "true") + ",\"status\":" + jstr(st) + ",\"file\":" + jstr(j.name.substr(0, 200)) + fmtf(",\"progress\":%.1f,\"remaining\":%s,\"nozzle\":%.1f,\"bed\":%.1f,\"layer\":\"%d/%d\",\"cancelled\":%d,\"printing\":%s}",

@@ -26,6 +26,9 @@ pio run -e MM_PANDORE_USB_SD
 要先安裝 [PlatformIO](https://platformio.org/)。編譯時 `config.ini` 會覆蓋兩個 `Configuration` 檔裡的同名設定，所以改設定時先看 `config.ini`。
 刷之前請核對電壓、行程、馬達方向和溫度感測器是不是和你的機器一樣。
 
+> [!IMPORTANT]
+> **更新會清掉印表機裡存的設定**，因為 PANDORE 的範例從 3 × 3 點改成量 4 × 4 點。更新前先送出 `M503`，把回答存下來。更新後把步進值、PID 和 Z 偏移填回去，用 `M500` 存檔，再校正噴頭高度並做一次自動調平，才開始列印。PrintFerry 的備份不包含這些數值。
+
 - `MM_PANDORE_USB_SD`：強化模式用，SD 卡可以經 USB 寫入。
 - `MM_PANDORE`：同樣的設定，但 SD 卡不能經 USB 寫入。
 
@@ -33,11 +36,13 @@ pio run -e MM_PANDORE_USB_SD
 
 | 部分 | 修改內容 | 主要檔案（在 `Marlin/src/`） |
 |---|---|---|
-| PrintFerry 指令 | 新增 `M7992`～`M7999`，會先確認印表機的狀態再動作：檔案大小相同才開始列印、只對指定的那次列印下指令、回報狀態、床面校正、斷電前安全停機 | `feature/xlb_link.*`、`gcode/gcode.*` |
+| PrintFerry 指令 | 新增 `M7991`～`M7999`，會先確認印表機的狀態再動作：檔案大小相同才開始列印、只對指定的那次列印下指令、回報狀態、床面校正、斷電前安全停機 | `feature/xlb_link.*`、`gcode/gcode.*` |
 | 共用 SD 卡 | 同一時間只有一邊能用卡片。`M22 H` 借給 ESP32，`M21 H` 收回，列印中會拒絕 | `HAL/STM32/sd/msc_sd.*`、`sd/cardreader.*`、`gcode/sd/M21_M22.cpp` |
+| 壞掉的行 | PrintFerry 送的每一行都有檢查碼。線接觸不良、把兩個半行接在一起時，印表機會直接忽略 | `feature/xlb_frame.h`、`feature/e_parser.*`、`gcode/queue.cpp` |
 | 停止、暫停、換線 | 停止和回答可以指定是哪一次列印、哪一個問題，晚到的不會影響下一個 | `feature/e_parser.*`、`feature/pause.*`、`feature/host_actions.*`、`gcode/sd/M524.cpp`、`gcode/host/M876.cpp` |
 | 斷電續印 | 檔案換過就不接續 | `feature/powerloss.*`、`sd/SdBaseFile.*` |
-| 修正 | 確認設定真的有存進去、`M486` 不理會超出範圍的零件編號、PID 校正中也能緊急停止 | `module/settings.*`、`gcode/feature/cancel/M486.cpp`、`module/temperature.cpp` |
+| 修正 | 有存過調平資料時，開機後自動套用（bilinear 調平，要有 `XLB_LINK`）；檢查存檔時不會動到使用中的網格；確認設定真的有存進去、`M486` 不理會超出範圍的零件編號、PID 校正中也能緊急停止 | `module/settings.*`、`gcode/feature/cancel/M486.cpp`、`module/temperature.cpp` |
+| 把設定存在晶片 Flash 的 STM32 主機板 | 存到一半斷電時，沿用上一次的設定，不會變回預設值。例外：大約每存 32 次要先清空一次（約一秒），剛好在這時斷電，設定會消失；剛好在寫最後 4 個位元組時斷電，極少數情況也會。發生時要重新校正 | `HAL/STM32/eeprom/eeprom_flash.cpp` |
 | 只給 PANDORE | 腳位、主機板定義、編譯環境 | `pins/stm32f4/pins_MM_PANDORE.h`、`ini/stm32f4.ini`、`buildroot/…/MARLIN_MM_PANDORE` |
 | 螢幕 | 繁體中文，以及主選單的順序。**選單順序在每種主機板都會變** | `lcd/` |
 
@@ -80,6 +85,7 @@ git apply --whitespace=nowarn ../printferry/firmware/marlin-2.1.3-printferry.pat
 #define SDSUPPORT
 #define EEPROM_SETTINGS
 #define AUTO_BED_LEVELING_BILINEAR     // 還有你的調平感測器設定
+#define RESTORE_LEVELING_AFTER_G28     // 歸零後維持調平
 #define NOZZLE_PARK_FEATURE
 
 // Configuration_adv.h
@@ -104,7 +110,7 @@ git apply --whitespace=nowarn ../printferry/firmware/marlin-2.1.3-printferry.pat
 pio run -e STM32F407VG_btt_USB        # 換成你的主機板的環境
 ```
 1. 照主機板的說明更新韌體，再[重設存過的設定](../README.zh-TW.md#5-更新之後)。
-2. 用電腦接印表機的 USB 孔，開啟序列埠終端機（PrintFerry 的「控制」頁會擋下這些指令）。送出 `M7999 T1`。回答開頭是 `XLB t=1 v=2`，就代表修改有生效。
+2. 用電腦接印表機的 USB 孔，開啟序列埠終端機（PrintFerry 的「控制」頁會擋下這些指令）。送出 `M7999 T1`。回答開頭是 `XLB t=1 v=3`，就代表修改有生效。`v=2` 是 PrintFerry 0.5.0 的版本，還能用，但請找時間更新：線接觸不良時，送到一半的停止指令可能會停掉下一次列印。**請先更新 ESP32**：0.5.0 的 PrintFerry 不能和 `v=3` 的印表機連線。
 3. 送出 `M22 H`，電腦上應該會出現 SD 卡的隨身碟。在電腦上退出它，再送 `M21 H`，印表機應該又讀得到卡片。
 4. 接上 PrintFerry，「設定 → 印表機」應該顯示強化模式。
 5. 把[第一次實機測試](../README.zh-TW.md#第一次實機測試)全部做一遍，尤其是 SD 卡傳檔測試。

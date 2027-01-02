@@ -12,6 +12,7 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_littlefs.h"
+#include "nvs.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_random.h"
@@ -26,6 +27,7 @@ namespace xlb {
 static esp_ota_handle_t s_ota; static const esp_partition_t *s_part; static std::atomic<bool> s_ota_busy{false}; static bool s_first;
 
 uint64_t EspPlatform::ms() { return esp_timer_get_time() / 1000; }
+size_t EspPlatform::room() { return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT); }
 time_t EspPlatform::now() { const time_t t = time(nullptr); return t > 1700000000 ? t : 0; }
 void EspPlatform::random(uint8_t *d, size_t n) { esp_fill_random(d, n); }
 void EspPlatform::pbkdf2(const std::string &pw, const uint8_t *salt, size_t sn, uint32_t it, uint8_t out[32]) {
@@ -158,10 +160,39 @@ bool EspPlatform::ota_end(bool commit, std::string &err) {
   s_ota_busy = false;
   return ok;
 }
+static bool s_cut = true;
+bool EspPlatform::cut() { return s_cut; }
+bool EspPlatform::cut(bool on) {
+  nvs_handle_t h; if (nvs_open("ferry", NVS_READWRITE, &h) != ESP_OK) return false;
+  const bool ok = nvs_set_u8(h, "cut", on) == ESP_OK && nvs_commit(h) == ESP_OK; nvs_close(h);
+  if (!ok) ESP_LOGW("plat", "cut: nvs write failed");
+  return ok;
+}
+// 自動格式化會把設定和紀錄全部清掉，所以只在確定是空白、從來沒用過的時候才做。
+// 成功打開過（NVS 有記）或開頭有 littlefs 記號的，打不開時就留著：剛更新的話會退回舊版，舊版還讀得到
+static uint8_t fs_used(bool mark) {
+  nvs_handle_t h; uint8_t v = 0; if (nvs_open("ferry", mark ? NVS_READWRITE : NVS_READONLY, &h) != ESP_OK) return 0;
+  nvs_get_u8(h, "fs", &v); if (mark && !v && nvs_set_u8(h, "fs", 1) == ESP_OK) nvs_commit(h);
+  nvs_close(h); return v;
+}
+static bool fs_blank() {
+  if (fs_used(false)) return false;
+  const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "storage"); if (!p) return false;
+  for (size_t off : {0, 4096}) { char b[64]; if (esp_partition_read(p, off, b, sizeof b) != ESP_OK || std::string(b, sizeof b).find("littlefs") != std::string::npos) return false; }
+  return true;
+}
+// 只有明明白白記著「沒有」才算沒有。讀不到、記號不見了、NVS 被清掉，都當成可能送到一半；全新的板子除外
+void cut_begin(bool erased) {
+  nvs_handle_t h; uint8_t v = 1; esp_err_t e = erased ? ESP_ERR_NVS_NOT_FOUND : nvs_open("ferry", NVS_READONLY, &h);
+  if (e == ESP_OK) { e = nvs_get_u8(h, "cut", &v); nvs_close(h); }
+  if (e == ESP_ERR_NVS_NOT_FOUND) { s_cut = !fs_blank(); EspPlatform().cut(s_cut); }
+  else s_cut = e != ESP_OK || v;
+}
+void fs_format() { esp_littlefs_format("storage"); }
 bool fs_mount() {
-  esp_vfs_littlefs_conf_t c = {}; c.base_path = "/fs"; c.partition_label = "storage"; c.format_if_mount_failed = true;
+  esp_vfs_littlefs_conf_t c = {}; c.base_path = "/fs"; c.partition_label = "storage"; c.format_if_mount_failed = fs_blank();
   if (esp_vfs_littlefs_register(&c) != ESP_OK) return false;
-  mkdir("/fs/meta", 0775);
+  fs_used(true); mkdir("/fs/meta", 0775);
   return true;
 }
 }

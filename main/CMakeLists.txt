@@ -1,6 +1,6 @@
 idf_component_register(
   SRCS main.cpp usb_link.cpp uart_link.cpp net.cpp httpd.cpp plat.cpp ha.cpp
-       ../core/util.cpp ../core/gcode_scan.cpp ../core/multipart.cpp ../core/printer.cpp ../core/testprint.cpp ../core/app.cpp ../core/stock.cpp ../core/api.cpp
+       ../core/util.cpp ../core/gcode_scan.cpp ../core/multipart.cpp ../core/printer.cpp ../core/testprint.cpp ../core/app.cpp ../core/stock.cpp ../core/custom.cpp ../core/api.cpp
   INCLUDE_DIRS . ../core
   PRIV_REQUIRES json mbedtls esp_http_server esp_http_client esp-tls esp_wifi esp_netif esp_event nvs_flash app_update mqtt fatfs vfs esp_driver_gpio esp_driver_uart esp_timer lwip bootloader_support
   EMBED_FILES ${CMAKE_BINARY_DIR}/index.html.gz)
